@@ -21,6 +21,10 @@ Analogue support
     BIOS files / ROM formats are checked per core.
   * Generic mode: plain System/Region folders for a master archive.
 
+Nintendo Switch
+  * NSP/XCI <-> NSZ/XCZ compression, verify and info through nsz
+    (github.com/nicoboss/nsz, `pip install nsz`), with your own prod.keys.
+
 Console identification (in order of trust)
   * File format: header / magic-byte sniffing (GB, GBC, GBA, NDS, 3DS, N64, NES,
     FDS, SNES, Genesis, SMS, Game Gear, Lynx, 7800, NGP ... plus PS1/PS2/PSP,
@@ -82,6 +86,7 @@ EXT_TO_SYSTEM = {
     ".rvz": "Nintendo GameCube & Wii", ".wbfs": "Nintendo GameCube & Wii",
     ".wad": "Nintendo GameCube & Wii",
     ".nsp": "Nintendo Switch", ".xci": "Nintendo Switch",
+    ".nsz": "Nintendo Switch", ".xcz": "Nintendo Switch",  # nsz-compressed NSP / XCI
     ".md": "Sega Genesis", ".gen": "Sega Genesis", ".smd": "Sega Genesis",
     ".32x": "Sega 32X", ".sms": "Sega Master System",
     ".gg": "Sega Game Gear", ".sg": "Sega SG-1000",
@@ -620,6 +625,10 @@ def sniff_bytes(head: bytes, size: int, ext: str):
 
 
 def sniff_container(head: bytes):
+    if head[:4] == b"PFS0":
+        return ["Nintendo Switch"], "NSP/NSZ package (PFS0)"
+    if head[0x100:0x104] == b"HEAD":
+        return ["Nintendo Switch"], "XCI/XCZ card image"
     if head[:4] == b"CISO":
         return ["Sony PSP"], "CSO image"
     if head[:4] == b"\x00PBP":
@@ -1612,6 +1621,326 @@ def undo_worker(data, q, cancel=None):
     q.put(("undo_done", errors, remaining))
 
 
+# --------------------------------------------------------------------------
+# Nintendo Switch: NSZ / XCZ compression through nsz (github.com/nicoboss/nsz)
+# --------------------------------------------------------------------------
+# nsz is run as a separate program with --machine-readable, which prints one JSON
+# object per line ({"type": "progress" | "info" | "warning" | "error" | "complete" |
+# "summary" | "heartbeat", ...}). Nothing here imports nsz itself, so the app keeps
+# working without it, and an nsz update can't break the organizer.
+NSZ_PLAIN = {".nsp": ".nsz", ".xci": ".xcz"}           # compress: in -> out
+NSZ_PACKED = {v: k for k, v in NSZ_PLAIN.items()}       # decompress: in -> out
+SWITCH_EXT = set(NSZ_PLAIN) | set(NSZ_PACKED)
+NSZ_ACTIONS = {  # action: (nsz flags, verb shown in the status bar)
+    "compress": (["-C"], "Compressing"),
+    "decompress": (["-D"], "Decompressing"),
+    "verify": (["-V"], "Verifying"),
+    "quick_verify": (["-Q"], "Quick-verifying"),
+    "info": (["-i"], "Reading"),
+}
+NSZ_KEY_NAMES = ("prod.keys", "keys.txt")
+NSZ_INSTALL_HINT = ("nsz isn't installed. Install it with:\n\n"
+                    "    python -m pip install nsz\n\n"
+                    "or pick the nsz program (nsz.exe from its GitHub releases) in the Switch window.")
+_NSZ_ERROR_HELP = {  # nsz error code -> what to tell the user
+    700: "Your keys file is missing a key nsz needs. Dump a fresh prod.keys from your Switch "
+         "(Lockpick_RCM) that matches its firmware.",
+    702: "Your keys file couldn't be read. Dump a fresh prod.keys from your Switch.",
+    703: "No usable keys file was found. Pick your prod.keys in the Switch window.",
+    100: "Verification failed: the data doesn't match its hashes.",
+    300: "nsz couldn't read the title ID / version (often outdated keys).",
+}
+
+
+def nsz_command(custom: str = ""):
+    """The command that starts nsz, as a list, or None when it isn't installed.
+
+    Order: a program the user picked, `nsz` on PATH, the Scripts folder of this Python
+    (pip often puts it there without adding it to PATH on Windows), then this Python
+    importing the nsz package directly."""
+    if custom:
+        p = Path(custom).expanduser()
+        if p.is_file():
+            return [sys.executable, str(p)] if p.suffix.lower() == ".py" else [str(p)]
+    found = shutil.which("nsz")
+    if found:
+        return [found]
+    try:
+        import sysconfig
+        dirs = {sysconfig.get_path("scripts")}
+        try:
+            dirs.add(sysconfig.get_path("scripts", f"{os.name}_user"))
+        except KeyError:
+            pass
+        for d in filter(None, dirs):
+            for n in ("nsz.exe", "nsz"):
+                if (Path(d) / n).is_file():
+                    return [str(Path(d) / n)]
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        if importlib.util.find_spec("nsz"):
+            return [sys.executable, "-c",
+                    "import sys; from nsz import main; sys.argv[0] = 'nsz'; main()"]
+    except (ImportError, ValueError):
+        pass
+    return None
+
+
+def nsz_key_dirs() -> list:
+    """Folders nsz searches for prod.keys / keys.txt on its own."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    return [Path.home() / ".switch",
+            (Path(xdg) / "nsz") if xdg else Path.home() / ".config" / "nsz"]
+
+
+def find_keys(custom: str = ""):
+    """Path of the user's prod.keys / keys.txt, or None. A folder may be given."""
+    places = []
+    if custom:
+        p = Path(custom).expanduser()
+        places += [p / n for n in NSZ_KEY_NAMES] if p.is_dir() else [p]
+    places += [d / n for d in nsz_key_dirs() for n in NSZ_KEY_NAMES]
+    for p in places:
+        if p.is_file():
+            return p
+    return None
+
+
+def nsz_output(path: Path, action: str, out_dir=None):
+    """File that compress / decompress will write for `path`, or None."""
+    ext = path.suffix.lower()
+    table = NSZ_PLAIN if action == "compress" else NSZ_PACKED if action == "decompress" else {}
+    if ext not in table:
+        return None
+    return (Path(out_dir) if out_dir else path.parent) / (path.stem + table[ext])
+
+
+def nsz_applies(path: Path, action: str) -> bool:
+    """Can `action` be run on this file? (compress takes NSP/XCI, decompress NSZ/XCZ.)"""
+    ext = path.suffix.lower()
+    if action == "compress":
+        return ext in NSZ_PLAIN
+    if action == "decompress":
+        return ext in NSZ_PACKED
+    return ext in SWITCH_EXT
+
+
+def nsz_args(action: str, path: Path, opts: dict) -> list:
+    """nsz command-line arguments (without the program) for one file."""
+    flags, _verb = NSZ_ACTIONS[action]
+    args = ["--machine-readable"] + flags
+    if opts.get("keys"):
+        args += ["--keys", str(opts["keys"])]
+    if action == "compress":
+        args += ["-l", str(int(opts.get("level", 18)))]
+        if opts.get("block"):
+            args.append("-B")
+        if opts.get("long"):
+            args.append("-L")
+        if opts.get("verify", True):
+            # nsz re-reads what it wrote and checks every NCA hash (-V turns into -Q
+            # during compression anyway, with a warning, unless --keep is used)
+            args.append("-Q")
+        if opts.get("threads"):
+            args += ["-t", str(int(opts["threads"]))]
+    if action in ("compress", "decompress"):
+        if opts.get("out_dir"):
+            args += ["-o", str(opts["out_dir"])]
+        if opts.get("overwrite"):
+            args.append("-w")
+        if opts.get("fix_padding"):
+            args.append("-F")
+    args.append(str(path))
+    return args
+
+
+def parse_nsz_line(line: str) -> dict:
+    """One line of nsz output -> event dict. Non-JSON lines (tracebacks, banners)
+    become {"type": "text"}."""
+    line = line.rstrip("\r\n")
+    if line.startswith("{"):
+        try:
+            ev = json.loads(line)
+            if isinstance(ev, dict) and "type" in ev:
+                return ev
+        except ValueError:
+            pass
+    return {"type": "text", "message": line}
+
+
+def nsz_error_text(ev: dict) -> str:
+    """Readable text for an nsz error event (first line + advice for known codes)."""
+    msg = str(ev.get("message", "")).strip()
+    first = msg.splitlines()[0] if msg else "unknown error"
+    help_ = _NSZ_ERROR_HELP.get(ev.get("code"))
+    return f"{first} - {help_}" if help_ else first
+
+
+@dataclass
+class NszResult:
+    path: Path
+    ok: bool = False
+    skipped: bool = False
+    output: Path = None
+    message: str = ""
+    in_size: int = 0
+    lines: list = field(default_factory=list)  # info text (action "info")
+
+
+def run_nsz(cmd: list, on_event=lambda ev: None, cancel=None, timeout=None):
+    """Run nsz, calling on_event for every output line.
+    -> (exit code or None when stopped, [events])."""
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                            errors="replace", bufsize=1, env=env, creationflags=_NO_WINDOW)
+    events, stopped = [], threading.Event()
+
+    def watchdog():  # a blocked readline can't see the Stop button, so kill from here
+        while proc.poll() is None:
+            if cancel is not None and cancel.wait(0.2):
+                stopped.set()
+                _kill_tree(proc)
+                return
+
+    if cancel is not None:
+        threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        for line in proc.stdout:
+            ev = parse_nsz_line(line)
+            if ev["type"] == "heartbeat":
+                continue
+            events.append(ev)
+            on_event(ev)
+        code = proc.wait(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            _kill_tree(proc)
+        proc.stdout.close()
+    return (None if stopped.is_set() else code), events
+
+
+def _kill_tree(proc):
+    """Stop nsz and the worker processes it starts for compression."""
+    try:
+        if sys.platform.startswith("win"):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, creationflags=_NO_WINDOW)
+        else:
+            proc.kill()
+        proc.wait(timeout=10)
+    except Exception:
+        pass
+
+
+def _partial_outputs(out: Path, before: set):
+    """Leftovers of a stopped / failed run: the output file and nsz temp files."""
+    if not out:
+        return []
+    cands = [out] + list(out.parent.glob(out.name + ".*"))
+    return [p for p in cands if p.exists() and str(p) not in before]
+
+
+def nsz_one(cmd: list, action: str, path: Path, opts: dict, on_event=lambda ev: None,
+            cancel=None) -> NszResult:
+    """Run one nsz action on one file and work out what happened."""
+    res = NszResult(path)
+    try:
+        res.in_size = path.stat().st_size
+    except OSError:
+        pass
+    out = nsz_output(path, action, opts.get("out_dir"))
+    if out and out.exists() and not opts.get("overwrite"):
+        res.skipped, res.output, res.message = True, out, f"{out.name} already exists"
+        return res
+    if out and opts.get("out_dir"):
+        Path(opts["out_dir"]).mkdir(parents=True, exist_ok=True)
+    before = {str(p) for p in _partial_outputs(out, set())} if out else set()
+    try:
+        code, events = run_nsz(cmd + nsz_args(action, path, opts), on_event, cancel)
+    except OSError as e:
+        res.message = f"couldn't start nsz: {e}"
+        return res
+    errors = [nsz_error_text(e) for e in events if e["type"] == "error"]
+    warnings = [str(e.get("message", "")) for e in events if e["type"] == "warning"]
+    summary = next((e for e in reversed(events) if e["type"] == "summary"), None)
+    if summary and summary.get("errors") and not errors:
+        errors = [str(e.get("message", "")).strip().splitlines()[-1]
+                  for e in summary["errors"] if e.get("message")]
+    if action == "info":
+        res.lines = [str(e.get("message", "")) for e in events if e["type"] in ("info", "text")]
+    if code is None:  # stopped: don't leave a half-written NSZ / NSP behind
+        for p in _partial_outputs(out, before):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        res.message = "stopped"
+        return res
+    if code != 0 or errors:
+        tail = [e["message"] for e in events if e["type"] == "text" and e["message"].strip()]
+        res.message = (errors[0] if errors else
+                       (tail[-1] if tail else f"nsz exited with code {code}"))
+        if out and code != 0:
+            for p in _partial_outputs(out, before):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        return res
+    if out:
+        if not out.exists():  # nsz skipped it (e.g. same title/version already in the folder)
+            res.skipped = True
+            res.message = warnings[-1] if warnings else f"nsz didn't write {out.name}"
+            return res
+        res.output = out
+    res.ok = True
+    res.message = {"compress": "compressed" + (" and verified" if opts.get("verify", True) else ""),
+                   "decompress": "decompressed", "verify": "verified OK",
+                   "quick_verify": "NCA hashes OK", "info": "read"}[action]
+    return res
+
+
+def nsz_worker(action: str, paths: list, opts: dict, q, cancel=None, cmd=None):
+    """Background job for the GUI: run `action` on every file, reporting through q:
+      ("nsz_progress", index, total, file name, step, percent or None)
+      ("nsz_done", action, [NszResult], stopped, [deleted originals])"""
+    cmd = cmd or nsz_command(opts.get("nsz_path", ""))
+    results, deleted = [], []
+    todo = [p for p in paths if nsz_applies(p, action)]
+    if cmd is None:
+        q.put(("nsz_done", action, [NszResult(p, message="nsz isn't installed") for p in todo],
+               False, []))
+        return
+    stopped = False
+    for i, p in enumerate(todo, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
+        q.put(("nsz_progress", i, len(todo), p.name, NSZ_ACTIONS[action][1], None))
+
+        def on_event(ev, i=i, p=p):
+            if ev["type"] == "progress":
+                q.put(("nsz_progress", i, len(todo), p.name,
+                       ev.get("step") or NSZ_ACTIONS[action][1], ev.get("percent")))
+
+        r = nsz_one(cmd, action, p, opts, on_event, cancel)
+        results.append(r)
+        if r.message == "stopped":
+            stopped = True
+            break
+        if (r.ok and r.output and opts.get("delete_source") and action in ("compress", "decompress")
+                and r.output.exists() and r.output.stat().st_size > 0):
+            try:
+                p.unlink()
+                deleted.append(str(p))
+            except OSError as e:
+                r.message += f" (couldn't delete the original: {e})"
+    q.put(("nsz_done", action, results, stopped, deleted))
+
+
 def load_config() -> dict:
     try:
         return json.loads(CONFIG_FILE.read_text())
@@ -1825,6 +2154,11 @@ class App(tk.Tk):
         self.menu.add_command(label="Assign system...", command=self.assign_system)
         self.menu.add_command(label="Show in folder", command=self.show_in_folder)
         self.menu.add_separator()
+        for act, text in (("compress", "Switch: compress to NSZ / XCZ"),
+                          ("decompress", "Switch: decompress to NSP / XCI"),
+                          ("verify", "Switch: verify"), ("info", "Switch: show info")):
+            self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
+        self.menu.add_separator()
         self.menu.add_command(label="Remove from list", command=self.remove_selected)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(ev, self._on_right_click)
@@ -1900,6 +2234,8 @@ class App(tk.Tk):
         self.dup_btn = ttk.Button(foot, text="Find duplicates", command=self.start_dup_scan)
         self.dup_btn.pack(side="right", padx=8)
         ttk.Button(foot, text="Check SD card", command=self.check_card).pack(side="right")
+        self.nsz_btn = ttk.Button(foot, text="Switch NSZ...", command=self.open_switch_tools)
+        self.nsz_btn.pack(side="right", padx=8)
 
     # ---- small helpers ----------------------------------------------------
     def _browse(self, var):
@@ -1928,7 +2264,7 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn):
             b.config(state=state)
         self.progress.stop()
         self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",
@@ -2561,6 +2897,235 @@ class App(tk.Tk):
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Couldn't write the file:\n{e}")
 
+    # ---- Nintendo Switch: NSZ / XCZ (nsz) ----------------------------------
+    def _nsz_opts(self) -> dict:
+        o = {"nsz_path": "", "keys": "", "out_dir": "", "level": 18, "block": False,
+             "verify": True, "overwrite": False, "delete_source": False}
+        o.update(self.cfg.get("nsz", {}))
+        return o
+
+    def _switch_targets(self, action=None):
+        """Selected Switch files, or every Switch file shown in the list."""
+        sel = self._selected_roms()
+        pool = sel or [self.by_uid[int(i)] for i in self.tree.get_children()
+                       if int(i) in self.by_uid]
+        paths = [r.path for r in pool if r.path.suffix.lower() in SWITCH_EXT]
+        if action:
+            paths = [p for p in paths if nsz_applies(p, action)]
+        return paths, bool(sel)
+
+    def open_switch_tools(self, action=None):
+        """Settings + actions for nsz. With an action (right-click menu) and everything
+        already set up, run it straight away."""
+        if self.busy:
+            return
+        opts = self._nsz_opts()
+        if action and nsz_command(opts["nsz_path"]) and (
+                action == "info" or find_keys(opts["keys"])):
+            self.run_nsz_action(action, opts)
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Nintendo Switch - NSZ / XCZ")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="Compress NSP/XCI to NSZ/XCZ and back with nsz (nicoboss/nsz). "
+                  "Uses your own prod.keys dumped from your Switch.",
+                  style="Muted.TLabel", wraplength=560).grid(row=0, column=0, columnspan=3,
+                                                             sticky="w", pady=(0, 12))
+        v = {k: tk.StringVar(value=str(opts[k])) for k in ("nsz_path", "keys", "out_dir")}
+        level = tk.IntVar(value=int(opts["level"]))
+        flags = {k: tk.BooleanVar(value=bool(opts[k]))
+                 for k in ("block", "verify", "overwrite", "delete_source")}
+        status = {k: tk.StringVar() for k in ("nsz", "keys", "files")}
+
+        def update(*_a):
+            cmd = nsz_command(v["nsz_path"].get().strip())
+            status["nsz"].set(("Found: " + " ".join(cmd[-1:] if len(cmd) < 3 else ["Python package"]))
+                              if cmd else "Not found - install it or pick the nsz program")
+            k = find_keys(v["keys"].get().strip())
+            status["keys"].set(f"Using {k}" if k else
+                               "Not found - needed for everything except Info")
+            paths, sel = self._switch_targets()
+            status["files"].set(
+                f"{len(paths):,} {'selected' if sel else 'listed'} Switch file(s): "
+                f"{sum(p.suffix.lower() in NSZ_PLAIN for p in paths):,} NSP/XCI, "
+                f"{sum(p.suffix.lower() in NSZ_PACKED for p in paths):,} NSZ/XCZ"
+                if paths else "No Switch files in the list - scan a folder with .nsp/.xci/.nsz/.xcz")
+
+        def pick_file(var, title, types):
+            f = filedialog.askopenfilename(parent=dlg, title=title, filetypes=types)
+            if f:
+                var.set(f)
+
+        def pick_dir(var):
+            d = filedialog.askdirectory(parent=dlg, initialdir=var.get() or str(Path.home()))
+            if d:
+                var.set(d)
+
+        rows = [
+            ("nsz program", "nsz_path", lambda: pick_file(
+                v["nsz_path"], "Pick nsz", [("nsz", "nsz*"), ("All files", "*")]), "nsz"),
+            ("Keys file", "keys", lambda: pick_file(
+                v["keys"], "Pick prod.keys", [("Keys", "*.keys *.txt"), ("All files", "*")]), "keys"),
+            ("Output folder", "out_dir", lambda: pick_dir(v["out_dir"]), None),
+        ]
+        r = 1
+        for label, key, browse, st in rows:
+            ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w", padx=(0, 12), pady=(6, 0))
+            ttk.Entry(frm, textvariable=v[key], width=50).grid(row=r, column=1, sticky="ew", pady=(6, 0))
+            ttk.Button(frm, text="Browse...", command=browse).grid(row=r, column=2, padx=(8, 0), pady=(6, 0))
+            r += 1
+            text = status[st] if st else None
+            if text is not None:
+                ttk.Label(frm, textvariable=text, style="Muted.TLabel").grid(
+                    row=r, column=1, sticky="w")
+            else:
+                ttk.Label(frm, text="Empty = next to each file", style="Muted.TLabel").grid(
+                    row=r, column=1, sticky="w")
+            r += 1
+            v[key].trace_add("write", update)
+        install = ttk.Button(frm, text="Install nsz (pip)", command=lambda: (
+            dlg.destroy(), self.install_nsz()))
+        install.grid(row=2, column=2, padx=(8, 0))
+
+        opt = ttk.Frame(frm)
+        opt.grid(row=r, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        ttk.Label(opt, text="Level").pack(side="left")
+        ttk.Spinbox(opt, from_=1, to=22, textvariable=level, width=4).pack(side="left", padx=(6, 18))
+        for key, text in (("block", "Block mode for NSZ (XCZ always)"),
+                          ("verify", "Verify after compressing"),
+                          ("overwrite", "Overwrite existing"),
+                          ("delete_source", "Delete originals after success")):
+            ttk.Checkbutton(opt, text=text, variable=flags[key]).pack(side="left", padx=(0, 14))
+        r += 1
+        ttk.Label(frm, text="Level 18 is nsz's default; 22 is smallest but much slower. Block mode "
+                  "allows random access and multi-threading at a slightly bigger size.",
+                  style="Muted.TLabel", wraplength=560).grid(row=r, column=0, columnspan=3,
+                                                             sticky="w", pady=(4, 0))
+        r += 1
+        ttk.Label(frm, textvariable=status["files"]).grid(row=r, column=0, columnspan=3,
+                                                          sticky="w", pady=(12, 0))
+        r += 1
+        update()
+
+        def go(act):
+            try:
+                lvl = max(1, min(22, int(level.get())))
+            except (tk.TclError, ValueError):
+                lvl = 18
+            new = {k: var.get().strip() for k, var in v.items()}
+            new.update({k: var.get() for k, var in flags.items()}, level=lvl)
+            self.cfg["nsz"] = new
+            self._save_config()
+            dlg.destroy()
+            if act:
+                self.run_nsz_action(act, self._nsz_opts())
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=r, column=0, columnspan=3, sticky="e", pady=(16, 0))
+        ttk.Button(btns, text="Close", command=lambda: go(None)).pack(side="right")
+        for act, text in (("info", "Info"), ("quick_verify", "Quick verify"),
+                          ("verify", "Verify"), ("decompress", "Decompress"),
+                          ("compress", "Compress")):
+            ttk.Button(btns, text=text, command=lambda a=act: go(a),
+                       style="Accent.TButton" if act == "compress" else "TButton"
+                       ).pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: go(None))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: go(None))
+
+    def run_nsz_action(self, action, opts):
+        if self.busy:
+            return
+        cmd = nsz_command(opts.get("nsz_path", ""))
+        if not cmd:
+            messagebox.showwarning(APP_NAME, NSZ_INSTALL_HINT)
+            return
+        paths, _sel = self._switch_targets(action)
+        if not paths:
+            want = {"compress": "NSP/XCI", "decompress": "NSZ/XCZ"}.get(action, "Switch")
+            messagebox.showinfo(APP_NAME, f"No {want} files to work on. Scan a folder, "
+                                "then select files (or show them all).")
+            return
+        keys = find_keys(opts.get("keys", ""))
+        if not keys and action != "info":
+            messagebox.showwarning(APP_NAME, "nsz needs your Switch keys (prod.keys, dumped "
+                                   "from your own console with Lockpick_RCM).\nPick the file "
+                                   "in the Switch window, or put it in ~/.switch/.")
+            return
+        if action != "info" and opts.get("delete_source") and action in ("compress", "decompress"):
+            if not messagebox.askyesno(APP_NAME, f"Delete the {len(paths):,} original file(s) "
+                                       "after each one is written successfully?\nThis can't be undone."):
+                return
+        run = dict(opts, keys=str(keys) if keys else "")
+        self._set_busy(True, f"{NSZ_ACTIONS[action][1]} {len(paths):,} file(s) with nsz...")
+        threading.Thread(target=nsz_worker, args=(action, paths, run, self.q, self.cancel, cmd),
+                         daemon=True).start()
+
+    def install_nsz(self):
+        if self.busy:
+            return
+        if getattr(sys, "frozen", False):
+            messagebox.showinfo(APP_NAME, NSZ_INSTALL_HINT)
+            return
+        if not messagebox.askyesno(APP_NAME, "Install nsz from PyPI now?\n\n"
+                                   f"{sys.executable} -m pip install --upgrade nsz"):
+            return
+        self._set_busy(True, "Installing nsz...", indeterminate=True)
+
+        def work():
+            try:
+                p = _run([sys.executable, "-m", "pip", "install", "--upgrade", "nsz"], timeout=900)
+                self.q.put(("nsz_installed", p.returncode == 0, (p.stdout + p.stderr)[-1500:]))
+            except Exception as e:
+                self.q.put(("nsz_installed", False, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _nsz_done(self, action, results, stopped, deleted):
+        ok = [r for r in results if r.ok]
+        skipped = [r for r in results if r.skipped]
+        bad = [r for r in results if not r.ok and not r.skipped and r.message != "stopped"]
+        verb = {"compress": "Compressed", "decompress": "Decompressed", "verify": "Verified",
+                "quick_verify": "Quick-verified", "info": "Read"}[action]
+        summary = (("Stopped. " if stopped else "") + f"{verb} {len(ok):,} file(s)"
+                   + (f", {len(skipped):,} skipped" if skipped else "")
+                   + (f", {len(bad):,} failed" if bad else "") + ".")
+        if action == "compress" and ok:
+            before = sum(r.in_size for r in ok)
+            after = sum(r.output.stat().st_size for r in ok if r.output and r.output.exists())
+            if before and after:
+                summary += f" {human(before)} -> {human(after)} ({after * 100 / before:.0f}%)."
+        if deleted:
+            summary += f" Deleted {len(deleted):,} original(s)."
+        self._set_busy(False, summary)
+        if action == "info" and ok:
+            self._show_text("nsz info", "\n\n".join(
+                f"== {r.path.name} ==\n" + "\n".join(r.lines) for r in results if r.lines))
+        problems = [f"{r.path.name}: {r.message}" for r in bad + skipped]
+        if problems:
+            shown = "\n".join(problems[:8]) + ("\n..." if len(problems) > 8 else "")
+            (messagebox.showwarning if bad else messagebox.showinfo)(
+                APP_NAME, f"{summary}\n\n{shown}")
+        elif action != "info":
+            messagebox.showinfo(APP_NAME, summary)
+        if action in ("compress", "decompress") and ok and self.src_var.get().strip():
+            self.scan()  # show the new files
+
+    def _show_text(self, title, text):
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.geometry("760x520")
+        box = tk.Text(win, wrap="none", font=("Courier", 10))
+        sb = ttk.Scrollbar(win, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        box.pack(fill="both", expand=True)
+        box.insert("1.0", text)
+        box.config(state="disabled")
+
     # ---- worker messages --------------------------------------------------
     def _poll(self):
         try:
@@ -2628,6 +3193,22 @@ class App(tk.Tk):
             else:
                 messagebox.showinfo(APP_NAME, summary)
             self.scan()  # reflect the new reality
+        elif kind == "nsz_progress":
+            _, i, total, name, step, pct = msg
+            self.progress.config(mode="determinate", maximum=max(total, 1) * 100,
+                                 value=(i - 1) * 100 + (pct or 0))
+            self.status_var.set(f"{step} {i:,}/{total:,}: {name}"
+                                + (f" - {pct:.0f}%" if pct is not None else ""))
+        elif kind == "nsz_done":
+            self._nsz_done(*msg[1:])
+        elif kind == "nsz_installed":
+            _, ok, out = msg
+            self._set_busy(False, "nsz installed." if ok else "Installing nsz failed.")
+            if ok and nsz_command(self._nsz_opts()["nsz_path"]):
+                messagebox.showinfo(APP_NAME, "nsz is installed. Open Switch NSZ... to use it.")
+            else:
+                messagebox.showwarning(APP_NAME, ("pip finished, but nsz still can't be found.\n\n"
+                                       if ok else "pip failed:\n\n") + out)
         elif kind == "undo_done":
             errors = msg[1]
             remaining = msg[2] if len(msg) > 2 else None
@@ -2657,6 +3238,8 @@ class App(tk.Tk):
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
                "delarch": self.delarch_var.get()}
+        if "nsz" in self.cfg:
+            cfg["nsz"] = self.cfg["nsz"]
         try:
             CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
         except OSError:
