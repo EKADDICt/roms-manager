@@ -135,7 +135,7 @@ check("fx undo restores sidecars", all((g/n).exists() for n in ("Msu (USA).sfc",
 
 # ---------------- regressions: earlier profiles untouched
 pp = ro.Planner(ro.PROFILE_POCKET, ro.SUB_NONE, ro.DUP_KEEP, ro.read_card(d/"none"), roms)
-check("Pocket: HuCard -> pce, CD skipped", str(pp.rel_dir(by["Bonk (USA).pce"])) == "Assets/pce/common" and pp.rel_dir(by["Ys (Japan).cue"]) is None)
+check("Pocket: HuCard -> pce, CD skipped", pp.rel_dir(by["Bonk (USA).pce"]).as_posix() == "Assets/pce/common" and pp.rel_dir(by["Ys (Japan).cue"]) is None)
 ps = ro.Planner(ro.PROFILE_SUPERNT, ro.SUB_NONE, ro.DUP_KEEP, ro.read_card(d/"none"), roms)
 check("Super Nt unchanged", str(ps.rel_dir(by["Chrono (USA).sfc"])) == "SNES")
 pg = ro.Planner(ro.PROFILE_GENERIC, ro.STRUCT_SYSTEM, ro.DUP_KEEP, None, roms)
