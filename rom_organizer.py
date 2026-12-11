@@ -2124,6 +2124,14 @@ class App(tk.Tk):
         self.search_var.trace_add("write", lambda *a: self._schedule_refresh())
         ttk.Entry(bar, textvariable=self.search_var, width=30).pack(side="left", padx=8)
         ttk.Button(bar, text="Assign system...", command=self.assign_system).pack(side="left")
+        # Switch: one click compresses the selected NSP/XCI (or all listed) with the saved
+        # settings; the first time (no nsz or keys yet) it opens the settings window instead
+        self.compress_btn = ttk.Button(bar, text="Compress NSP/XCI",
+                                       style="Accent.TButton",
+                                       command=lambda: self.open_switch_tools("compress"))
+        self.compress_btn.pack(side="left", padx=(16, 0))
+        self.nsz_btn = ttk.Button(bar, text="Switch NSZ...", command=self.open_switch_tools)
+        self.nsz_btn.pack(side="left", padx=(8, 0))
         self.count_var = tk.StringVar()
         ttk.Label(bar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
 
@@ -2234,8 +2242,6 @@ class App(tk.Tk):
         self.dup_btn = ttk.Button(foot, text="Find duplicates", command=self.start_dup_scan)
         self.dup_btn.pack(side="right", padx=8)
         ttk.Button(foot, text="Check SD card", command=self.check_card).pack(side="right")
-        self.nsz_btn = ttk.Button(foot, text="Switch NSZ...", command=self.open_switch_tools)
-        self.nsz_btn.pack(side="right", padx=8)
 
     # ---- small helpers ----------------------------------------------------
     def _browse(self, var):
@@ -2264,7 +2270,7 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn):
             b.config(state=state)
         self.progress.stop()
         self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",

@@ -18,7 +18,9 @@ Nt mini Noir v2, Super Nt (jailbreak layouts), and Generic folders (Manufacturer
 ## Nintendo Switch: NSZ / XCZ (via nsz)
 Compress NSP/XCI to NSZ/XCZ and back, verify, and show info, using
 [nsz](https://github.com/nicoboss/nsz) (`python -m pip install nsz`, or the **Install nsz** button).
-- Open **Switch NSZ...** (bottom bar) or right-click files -> *Switch: ...*. It works on the
+- **Compress NSP/XCI** (above the list) compresses in one click with your saved settings; the
+  first time it opens the settings. **Switch NSZ...** has all actions and options; right-click
+  files -> *Switch: ...* works too. It works on the
   selected Switch files, or on every Switch file shown in the list when nothing is selected.
 - Keys: your own `prod.keys` / `keys.txt` dumped from your Switch (Lockpick_RCM). Pick the file
   or folder, or leave it in `~/.switch/` or `~/.config/nsz/` where nsz looks by itself.
