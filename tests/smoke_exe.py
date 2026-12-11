@@ -14,23 +14,35 @@ env = dict(os.environ, HOME=home, USERPROFILE=home)
 fails = 0
 
 
+def run(args, timeout=180):
+    """Run the exe; on timeout kill the whole process tree (the onefile bootloader
+    starts a child, and nsz starts workers) so the pipes close and we don't hang."""
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=home, env=env)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        out, err = p.communicate(timeout=30)
+        err += f"\n[timed out after {timeout}s]"
+    return subprocess.CompletedProcess(args, p.returncode, out, err)
+
+
 def ck(label, ok, detail=""):
     global fails
     fails += not ok
     print("OK  " if ok else "FAIL", label, "" if ok else f"\n{detail}")
 
 
-p = subprocess.run([exe, "--run-nsz", "--help"], capture_output=True, text=True,
-                   timeout=180, cwd=home, env=env)
+p = run([exe, "--run-nsz", "--help"])
 ck("bundled nsz --help", "usage" in p.stdout.lower() and p.returncode == 0,
    f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
 
 fake = Path(home) / "fake.nsp"
 fake.write_bytes(b"PFS0" + b"\0" * 12)
-p = subprocess.run([exe, "--run-nsz", "--machine-readable", "-i", str(fake)],
-                   capture_output=True, text=True, timeout=180, cwd=home, env=env)
-ck("bundled nsz reports missing keys as JSON (error 703)",
-   '"code": 703' in p.stdout and p.returncode != 0,
+p = run([exe, "--run-nsz", "--machine-readable", "-i", str(fake)])
+ck("bundled nsz reports missing keys as JSON (error 703), exits 1 without hanging",
+   '"code": 703' in p.stdout and p.returncode == 1,
    f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
 
 gui = subprocess.Popen([exe], cwd=home, env=env)

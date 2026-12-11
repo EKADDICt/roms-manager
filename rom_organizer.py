@@ -1723,6 +1723,10 @@ def run_bundled_nsz(args: list) -> int:
         main()
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    except BaseException:  # nsz re-raises after reporting (e.g. missing keys). Print it
+        import traceback   # like the nsz program would: in the windowed .exe an uncaught
+        traceback.print_exc()  # exception opens a blocking error box instead
+        return 1
     return 0
 
 
