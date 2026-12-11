@@ -15,9 +15,23 @@ Nt mini Noir v2, Super Nt (jailbreak layouts), and Generic folders (Manufacturer
 - Move or copy, duplicate handling, saves follow ROMs (Pocket, SC64, SD2SNES sidecars)
 - Stop button; Undo (JSON log); SD card check per device; sidebar grouped by manufacturer
 
+## Nintendo Switch: view contents (NxFileViewer)
+Right-click NSP / NSZ / XCI / XCZ files > **Switch: view contents (NxFileViewer)** opens each one
+in [NxFileViewer](https://github.com/Myster-Tee/NxFileViewer) (browse the content tree, export
+files, verify hash/signature, see missing keys).
+- NxFileViewer is a separate GPL-3.0 Windows app (needs the .NET 8 Desktop Runtime) that you
+  download from its [releases page](https://github.com/Myster-Tee/NxFileViewer/releases). It is
+  launched as `NxFileViewer.exe <file>`, never bundled or modified by this app.
+- Found automatically on PATH, next to `rom_organizer.py` (also `NxFileViewer/`, `tools/`), or in
+  `%LOCALAPPDATA%` / `Program Files` `\NxFileViewer`. Otherwise you're asked to locate it once
+  and the path is saved in `~/.rom_organizer_config.json` (`"nxfv"`).
+- It needs your own `prod.keys` (next to the exe or in `%UserProfile%\.switch`).
+- macOS / Linux: launched through `wine` if it's on PATH (untested; .NET 8 must be set up in Wine).
+  Up to 8 windows per click.
+
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nxfv). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. No Android build (Tkinter); see notes below.

@@ -40,6 +40,9 @@ What it does
         System/            System/Region/            System/A-Z/
   * Keeps multi-file discs (.cue + .bin tracks, .gdi) together
   * Remembers your last operation so you can UNDO it
+  * Opens Switch files (NSP/NSZ/XCI/XCZ) in NxFileViewer to browse their
+    contents (right-click > Switch: view contents). NxFileViewer is a separate
+    GPL-3.0 Windows app you download yourself; it is launched, not bundled.
 """
 from __future__ import annotations
 
@@ -56,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import webbrowser
 import zipfile
 import tkinter as tk
 from collections import Counter, defaultdict
@@ -82,6 +86,7 @@ EXT_TO_SYSTEM = {
     ".rvz": "Nintendo GameCube & Wii", ".wbfs": "Nintendo GameCube & Wii",
     ".wad": "Nintendo GameCube & Wii",
     ".nsp": "Nintendo Switch", ".xci": "Nintendo Switch",
+    ".nsz": "Nintendo Switch", ".xcz": "Nintendo Switch",  # nsz-compressed NSP / XCI
     ".md": "Sega Genesis", ".gen": "Sega Genesis", ".smd": "Sega Genesis",
     ".32x": "Sega 32X", ".sms": "Sega Master System",
     ".gg": "Sega Game Gear", ".sg": "Sega SG-1000",
@@ -1612,6 +1617,58 @@ def undo_worker(data, q, cancel=None):
     q.put(("undo_done", errors, remaining))
 
 
+# --------------------------------------------------------------------------
+# NxFileViewer (github.com/Myster-Tee/NxFileViewer, GPL-3.0, Windows / .NET 8)
+# --------------------------------------------------------------------------
+# A GUI viewer for Switch files with no command-line output, so we only launch
+# the user's own copy as a separate program:  NxFileViewer.exe <file>
+# (it opens its first argument at startup; each launch is a new window).
+NXFV_EXT = {".nsp", ".nsz", ".xci", ".xcz"}
+NXFV_URL = "https://github.com/Myster-Tee/NxFileViewer/releases"
+NXFV_MAX_WINDOWS = 8
+
+
+def nxfv_candidates() -> list:
+    """Usual places for NxFileViewer.exe (no installer, so these are guesses)."""
+    here = Path(__file__).resolve().parent
+    dirs = [here, here / "NxFileViewer", here / "tools", here / "tools" / "NxFileViewer"]
+    for var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        v = os.environ.get(var)
+        if v:
+            dirs += [Path(v) / "NxFileViewer", Path(v) / "Programs" / "NxFileViewer"]
+    dirs.append(Path.home() / "NxFileViewer")
+    return [d / "NxFileViewer.exe" for d in dirs]
+
+
+def find_nxfv(custom: str = ""):
+    """Path of the NxFileViewer executable, or None. A saved/picked path wins."""
+    if custom:
+        p = Path(custom).expanduser()
+        return str(p) if p.is_file() else None
+    for n in ("NxFileViewer", "NxFileViewer.exe"):
+        found = shutil.which(n)
+        if found:
+            return found
+    for p in nxfv_candidates():
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def nxfv_command(exe: str, file: Path, platform: str = sys.platform, wine=None):
+    """Command line that opens `file` in NxFileViewer, or None if it can't run here.
+    It's a Windows-only app: elsewhere a .exe needs wine (with .NET 8 inside it);
+    a non-.exe path (e.g. the user's own wrapper script) is run as is."""
+    if platform.startswith("win") or not exe.lower().endswith(".exe"):
+        return [exe, str(file)]
+    wine = wine if wine is not None else shutil.which("wine")
+    return [wine, exe, str(file)] if wine else None
+
+
+def switch_files(paths) -> list:
+    return [Path(p) for p in paths if Path(p).suffix.lower() in NXFV_EXT]
+
+
 def load_config() -> dict:
     try:
         return json.loads(CONFIG_FILE.read_text())
@@ -1824,6 +1881,8 @@ class App(tk.Tk):
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label="Assign system...", command=self.assign_system)
         self.menu.add_command(label="Show in folder", command=self.show_in_folder)
+        self.menu.add_command(label="Switch: view contents (NxFileViewer)",
+                              command=self.view_switch_contents)
         self.menu.add_separator()
         self.menu.add_command(label="Remove from list", command=self.remove_selected)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
@@ -2394,6 +2453,64 @@ class App(tk.Tk):
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Couldn't open the folder:\n{e}")
 
+    def _nxfv_path(self) -> str:
+        return (self.cfg.get("nxfv") or {}).get("path", "")
+
+    def _locate_nxfv(self):
+        """Ask where NxFileViewer.exe is (or open its download page). Returns a path or None."""
+        ans = messagebox.askyesnocancel(
+            APP_NAME,
+            "NxFileViewer wasn't found.\n\n"
+            "It's a free Windows app (GPL-3.0, needs the .NET 8 Desktop Runtime) that "
+            "browses NSP / NSZ / XCI / XCZ contents. It also needs your own prod.keys "
+            "(next to the .exe or in %UserProfile%\\.switch).\n\n"
+            "Yes: locate NxFileViewer.exe\nNo: open the download page")
+        if ans is None:
+            return None
+        if ans is False:
+            webbrowser.open(NXFV_URL)
+            return None
+        exe = filedialog.askopenfilename(
+            title="Locate NxFileViewer.exe",
+            filetypes=[("NxFileViewer", "NxFileViewer*"), ("Programs", "*.exe"), ("All files", "*")])
+        if not exe:
+            return None
+        self.cfg["nxfv"] = {"path": exe}
+        self._save_config()
+        return exe
+
+    def view_switch_contents(self):
+        files = switch_files(r.path for r in self._selected_roms())
+        if not files:
+            messagebox.showinfo(APP_NAME, "Select one or more Switch files (.nsp .nsz .xci .xcz) first.")
+            return
+        saved = self._nxfv_path()
+        exe = find_nxfv(saved)
+        if not exe:
+            if saved:  # remembered path went away: forget it and look again
+                self.cfg.pop("nxfv", None)
+                exe = find_nxfv()
+            exe = exe or self._locate_nxfv()
+            if not exe:
+                return
+        if len(files) > NXFV_MAX_WINDOWS and not messagebox.askyesno(
+                APP_NAME, f"Open the first {NXFV_MAX_WINDOWS} of {len(files)} files "
+                          "(one NxFileViewer window each)?"):
+            return
+        for f in files[:NXFV_MAX_WINDOWS]:
+            cmd = nxfv_command(exe, f)
+            if cmd is None:
+                messagebox.showerror(
+                    APP_NAME, "NxFileViewer is a Windows program. On this system it needs Wine "
+                              "(with the .NET 8 Desktop Runtime installed in it), and 'wine' "
+                              "wasn't found on PATH.")
+                return
+            try:
+                subprocess.Popen(cmd, cwd=str(Path(exe).parent))
+            except OSError as e:
+                messagebox.showerror(APP_NAME, f"Couldn't start NxFileViewer:\n{e}")
+                return
+
     # ---- actions: scan ----------------------------------------------------
     def scan(self):
         if self.busy:
@@ -2657,6 +2774,8 @@ class App(tk.Tk):
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
                "delarch": self.delarch_var.get()}
+        if self.cfg.get("nxfv"):
+            cfg["nxfv"] = self.cfg["nxfv"]
         try:
             CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
         except OSError:
