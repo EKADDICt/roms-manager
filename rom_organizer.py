@@ -1,0 +1,2671 @@
+#!/usr/bin/env python3
+"""
+ROM Organizer for Analogue - a simple desktop app that sorts ROM collections,
+with first-class support for Analogue devices.
+
+Requirements: Python 3.8+ (tkinter is included with the standard installers).
+Run:          python rom_organizer.py
+
+Analogue support
+  * Analogue Pocket: writes to  <SD>/Assets/<platform>/common  (openFPGA layout),
+    reads the installed cores on the card to pick platform folders, warns about
+    missing cores / BIOS files / unsupported extensions, splits huge folders
+    A-Z, and moves matching save files so progress isn't orphaned.
+  * SummerCart64 (N64FlashcartMenu): stock-card layout from the SC64 SD Card
+    Builder - N64, 64DD, NES, snes_rom, GBC, smsPlus64, Channel F folders,
+    optional one-folder-per-game with a saves/ folder, saves follow moved ROMs,
+    N64 byte-order / size checks, and emulator / 64DD IPL checks in /menu.
+  * Mega Sg / Nt mini Noir v2 / Super Nt jailbreak firmware: ROMs go into the
+    system folders already on your card (extract the firmware ZIP first), big
+    folders are split to stay under the firmware's per-folder file limit, and
+    BIOS files / ROM formats are checked per core.
+  * Generic mode: plain System/Region folders for a master archive.
+
+Console identification (in order of trust)
+  * File format: header / magic-byte sniffing (GB, GBC, GBA, NDS, 3DS, N64, NES,
+    FDS, SNES, Genesis, SMS, Game Gear, Lynx, 7800, NGP ... plus PS1/PS2/PSP,
+    Saturn, Sega CD, Dreamcast and GameCube/Wii discs, CHD GD-ROMs, and the
+    ROM inside a .zip)
+  * File extension
+  * Release name tags: (GBA), [SNES], Title_USA_GBA-GROUP ...
+  * Parent folder name
+
+What it does
+  * Scans a folder (and optionally subfolders) for ROMs / disc images
+  * Detects the system from the file extension, or from the folder name
+    for ambiguous files (.zip, .7z, .iso, .bin, .chd ...)
+  * Reads the region from the file name tags: (USA), (Europe), (Japan) ...
+  * Finds exact duplicates (MD5) and lets you skip them or set them aside
+  * Moves or copies everything into a tidy library:
+        System/            System/Region/            System/A-Z/
+  * Keeps multi-file discs (.cue + .bin tracks, .gdi) together
+  * Remembers your last operation so you can UNDO it
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import zipfile
+import tkinter as tk
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+APP_NAME = "ROM Organizer"
+CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
+UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
+
+# --------------------------------------------------------------------------
+# Data tables
+# --------------------------------------------------------------------------
+EXT_TO_SYSTEM = {
+    ".nes": "Nintendo NES", ".fds": "Famicom Disk System",
+    ".sfc": "Super Nintendo", ".smc": "Super Nintendo", ".swc": "Super Nintendo",
+    ".fig": "Super Nintendo", ".bs": "Super Nintendo",
+    ".gb": "Game Boy", ".gbc": "Game Boy Color", ".gba": "Game Boy Advance",
+    ".n64": "Nintendo 64", ".z64": "Nintendo 64", ".v64": "Nintendo 64",
+    ".nds": "Nintendo DS", ".3ds": "Nintendo 3DS", ".cia": "Nintendo 3DS",
+    ".vb": "Virtual Boy",
+    ".gcm": "Nintendo GameCube & Wii", ".gcz": "Nintendo GameCube & Wii",
+    ".rvz": "Nintendo GameCube & Wii", ".wbfs": "Nintendo GameCube & Wii",
+    ".wad": "Nintendo GameCube & Wii",
+    ".nsp": "Nintendo Switch", ".xci": "Nintendo Switch",
+    ".md": "Sega Genesis", ".gen": "Sega Genesis", ".smd": "Sega Genesis",
+    ".32x": "Sega 32X", ".sms": "Sega Master System",
+    ".gg": "Sega Game Gear", ".sg": "Sega SG-1000",
+    ".pce": "TurboGrafx-16", ".sgx": "TurboGrafx-16",
+    ".a26": "Atari 2600", ".a52": "Atari 5200", ".a78": "Atari 7800",
+    ".lnx": "Atari Lynx", ".j64": "Atari Jaguar", ".jag": "Atari Jaguar",
+    ".ngp": "Neo Geo Pocket", ".ngc": "Neo Geo Pocket Color",
+    ".ws": "WonderSwan", ".wsc": "WonderSwan Color",
+    ".col": "ColecoVision", ".int": "Intellivision", ".vec": "Vectrex",
+    ".min": "Pokemon Mini",
+    ".ndd": "Nintendo 64DD", ".chf": "Fairchild Channel F",
+    ".pbp": "Sony PSP", ".cso": "Sony PSP",
+    ".d64": "Commodore 64", ".t64": "Commodore 64", ".prg": "Commodore 64",
+    ".adf": "Commodore Amiga",
+    # jailbreak mapper / format extensions
+    ".scm": "Sega Master System", ".skr": "Sega Master System",
+    ".gkr": "Sega Game Gear",
+    ".ce0": "ColecoVision", ".ce1": "ColecoVision", ".cf0": "ColecoVision",
+    ".md1": "Megaduck", ".md2": "Megaduck",
+    ".sv": "Watara Supervision", ".intv": "Intellivision",
+}
+# Extensions that don't identify a system on their own.
+AMBIGUOUS_EXT = {".zip", ".7z", ".rar", ".iso", ".bin", ".cue", ".chd",
+                 ".img", ".gdi", ".cdi", ".rom", ".dsk"}
+
+_ALIAS_SOURCES = {
+    "Nintendo NES": ["nes", "famicom", "nintendoentertainmentsystem"],
+    "Super Nintendo": ["snes", "sfc", "supernes", "superfamicom", "supernintendo"],
+    "Game Boy": ["gb", "gameboy"],
+    "Game Boy Color": ["gbc", "gameboycolor"],
+    "Game Boy Advance": ["gba", "gameboyadvance"],
+    "Nintendo 64": ["n64", "nintendo64"],
+    "Nintendo 64DD": ["64dd", "n64dd", "nintendo64dd"],
+    "Fairchild Channel F": ["channelf", "fairchildchannelf", "chf"],
+    "Nintendo DS": ["nds", "nintendods", "ds"],
+    "Nintendo 3DS": ["3ds", "nintendo3ds"],
+    "Nintendo GameCube & Wii": ["gc", "gamecube", "ngc", "wii", "nintendowii",
+                                "nintendogamecube"],
+    "Nintendo Switch": ["switch", "nintendoswitch", "nsw"],
+    "Sega Genesis": ["genesis", "megadrive", "segagenesis", "segamegadrive", "md"],
+    "Sega Master System": ["mastersystem", "sms", "segamastersystem"],
+    "Sega Game Gear": ["gamegear", "gg", "segagamegear"],
+    "Sega CD": ["segacd", "megacd"],
+    "Sega Saturn": ["saturn", "segasaturn"],
+    "Sega Dreamcast": ["dreamcast", "dc", "segadreamcast"],
+    "Sony PlayStation": ["psx", "ps1", "psone", "playstation", "sonyplaystation"],
+    "Sony PlayStation 2": ["ps2", "playstation2", "sonyplaystation2"],
+    "Sony PSP": ["psp", "playstationportable", "sonypsp"],
+    "TurboGrafx-16": ["pcengine", "turbografx16", "turbografx", "tg16", "pce"],
+    "TurboGrafx-CD": ["pcenginecd", "turbografxcd", "turbografx16cd", "tgcd", "pcecd",
+                      "supercdrom2", "cdrom2", "pcenginecdrom2", "tg16cd"],
+    "Atari 2600": ["atari2600", "a2600"],
+    "Atari 7800": ["atari7800"],
+    "Atari Lynx": ["lynx", "atarilynx"],
+    "Neo Geo": ["neogeo", "neogeoaes", "neogeomvs"],
+    "Neo Geo Pocket": ["ngp", "neogeopocket"],
+    "Neo Geo Pocket Color": ["ngpc", "neogeopocketcolor"],
+    "WonderSwan": ["wonderswan", "ws"],
+    "WonderSwan Color": ["wonderswancolor", "wsc"],
+    "Sega SG-1000": ["sg1000", "segasg1000"],
+    "ColecoVision": ["coleco", "colecovision"],
+    "Intellivision": ["intv", "intellivision"],
+    "Atari Jaguar": ["jaguar", "atarijaguar"],
+    "Pokemon Mini": ["pokemini", "pokemonmini"],
+    "Megaduck": ["megaduck", "duck"],
+    "Watara Supervision": ["supervision", "watarasupervision", "sv"],
+    "Famicom Disk System": ["fds", "famicomdisksystem"],
+    "Arcade": ["arcade", "mame", "fba", "fbneo", "fbalpha"],
+    "Commodore 64": ["c64", "commodore64"],
+    "Commodore Amiga": ["amiga"],
+}
+FOLDER_ALIASES = {alias: system for system, names in _ALIAS_SOURCES.items()
+                  for alias in names}
+ALL_SYSTEMS = sorted(set(EXT_TO_SYSTEM.values()) | set(_ALIAS_SOURCES))
+
+_MAKER_SOURCES = {
+    "Nintendo": ["Nintendo NES", "Famicom Disk System", "Super Nintendo", "Game Boy",
+                 "Game Boy Color", "Game Boy Advance", "Nintendo 64", "Nintendo 64DD",
+                 "Nintendo DS", "Nintendo 3DS", "Virtual Boy", "Nintendo GameCube & Wii",
+                 "Nintendo Switch", "Pokemon Mini"],
+    "Sega": ["Sega Genesis", "Sega 32X", "Sega Master System", "Sega Game Gear",
+             "Sega SG-1000", "Sega CD", "Sega Saturn", "Sega Dreamcast"],
+    "Sony": ["Sony PlayStation", "Sony PlayStation 2", "Sony PSP"],
+    "NEC": ["TurboGrafx-16", "TurboGrafx-CD"],
+    "Atari": ["Atari 2600", "Atari 5200", "Atari 7800", "Atari Lynx", "Atari Jaguar"],
+    "SNK": ["Neo Geo", "Neo Geo Pocket", "Neo Geo Pocket Color"],
+    "Bandai": ["WonderSwan", "WonderSwan Color"],
+    "Coleco": ["ColecoVision"],
+    "Mattel": ["Intellivision"],
+    "GCE": ["Vectrex"],
+    "Fairchild": ["Fairchild Channel F"],
+    "Commodore": ["Commodore 64", "Commodore Amiga"],
+    "Watara": ["Watara Supervision"],
+    "Welback": ["Megaduck"],
+    "Arcade": ["Arcade"],
+}
+MAKER_OF = {system: maker for maker, systems in _MAKER_SOURCES.items() for system in systems}
+
+
+def maker_of(system: str) -> str:
+    """Manufacturer folder for a console ('Super Nintendo' -> 'Nintendo')."""
+    if system == "Unknown":
+        return "_Unknown"
+    return MAKER_OF.get(system, "Other")
+
+REGION_MAP = {
+    "usa": "USA", "u": "USA", "us": "USA", "europe": "Europe", "e": "Europe",
+    "eur": "Europe", "japan": "Japan", "j": "Japan", "jp": "Japan",
+    "jpn": "Japan", "world": "World", "w": "World", "korea": "Korea",
+    "brazil": "Brazil", "australia": "Australia", "asia": "Asia",
+    "china": "China", "germany": "Germany", "france": "France",
+    "spain": "Spain", "italy": "Italy", "netherlands": "Netherlands",
+    "sweden": "Sweden", "canada": "Canada", "taiwan": "Taiwan",
+    "russia": "Russia", "uk": "UK", "hong kong": "Hong Kong",
+    "scandinavia": "Scandinavia",
+}
+
+# Device profiles
+PROFILE_POCKET = "Analogue Pocket (SD card)"
+PROFILE_SC64 = "SummerCart64 (SD card)"
+PROFILE_DUO = "Analogue Duo - jailbreak (SD card)"
+PROFILE_SD2SNES = "SD2SNES / FXPAK Pro (SD card)"
+PROFILE_MEGASG = "Mega Sg - jailbreak (SD card)"
+PROFILE_NTMINI = "Nt mini Noir v2 - jailbreak (SD card)"
+PROFILE_SUPERNT = "Super Nt - jailbreak (SD card)"
+PROFILE_GENERIC = "Generic folders"
+PROFILES = [PROFILE_POCKET, PROFILE_DUO, PROFILE_SC64, PROFILE_SD2SNES, PROFILE_MEGASG,
+            PROFILE_NTMINI, PROFILE_SUPERNT, PROFILE_GENERIC]
+DEVICE_NOTES = {
+    PROFILE_POCKET: "Choose the SD card root as the library. ROMs go to Assets/<platform>/common, "
+                    "where each openFPGA core looks for them.",
+    PROFILE_DUO: "Duo jailbreak + SD card. HuCard ROMs (.pce/.sgx) go in Assets/pce/common; each "
+                 "CD game gets its own subfolder holding its .cue and .bin files.",
+    PROFILE_SD2SNES: "SNES ROMs go in one folder in the card root (not inside /sd2snes). "
+                     "Saves and MSU-1 files that sit next to a ROM move with it.",
+    PROFILE_SC64: "Put sc64menu.n64 in the card root. ROMs go in folders like N64, NES, snes_rom, "
+                  "GBC and smsPlus64 (the stock layout). FAT32 or exFAT.",
+    PROFILE_MEGASG: "Jailbreak firmware + FAT32 card. Genesis, Master System/SG-1000, Game Gear "
+                    "and ColecoVision. Folders are matched to your card.",
+    PROFILE_NTMINI: "Noir v2 jailbreak + FAT32 card. NES/FDS, GB/GBC, Genesis, SMS, Game Gear, "
+                    "Coleco, Atari 2600/7800, Intellivision... Folders are matched to your card.",
+    PROFILE_SUPERNT: "Jailbreak firmware + FAT32 card. Only SNES ROMs are used; they go in /SNES.",
+    PROFILE_GENERIC: "Sort into System folders anywhere - handy for a master archive.",
+}
+
+# Pocket platform folder ids, in order of preference. When a card is available
+# the first id that matches an installed core wins.
+POCKET_PLATFORMS = {
+    "Game Boy": ["gb"], "Game Boy Color": ["gbc"], "Game Boy Advance": ["gba"],
+    "Nintendo NES": ["nes"], "Super Nintendo": ["snes"],
+    "Sega Genesis": ["genesis"], "Sega Master System": ["sms"],
+    "Sega Game Gear": ["gg"], "Sega SG-1000": ["sg1000", "sms"],
+    "TurboGrafx-16": ["pce"], "Atari Lynx": ["lynx"],
+    "Atari 2600": ["a2600", "atari2600"], "Atari 7800": ["a7800"],
+    "ColecoVision": ["coleco"], "Intellivision": ["intv"],
+    "Neo Geo Pocket": ["ngp", "ngpc"], "Neo Geo Pocket Color": ["ngpc", "ngp"],
+    "WonderSwan": ["wonderswan", "ws"],
+    "WonderSwan Color": ["wonderswancolor", "wonderswan"],
+    "Pokemon Mini": ["poke_mini"], "Watara Supervision": ["supervision"],
+}
+# BIOS files the Pocket cores need inside Assets/<platform>/common
+PLATFORM_BIOS = {
+    "gb": ["dmg_bios.bin"], "gbc": ["gbc_bios.bin"], "gba": ["gba_bios.bin"],
+    "lynx": ["lynxboot.img"],
+}
+ARCHIVE_EXT = {".zip", ".7z", ".rar"}
+# Extensions that are never ROMs (skipped even when identifying by file contents)
+IGNORE_EXT = {".txt", ".nfo", ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".ico",
+              ".pdf", ".xml", ".json", ".csv", ".ini", ".cfg", ".log", ".md5", ".sha1",
+              ".crc", ".sav", ".srm", ".state", ".mp3", ".wav", ".ogg", ".flac", ".mp4",
+              ".mkv", ".avi", ".exe", ".dll", ".db", ".html", ".htm", ".lnk", ".url",
+              ".py", ".js", ".css", ".7z", ".rar", ".eep", ".sra", ".fla", ".mpk", ".cht"}
+SUPPORT_FILES = {"dmg_bios.bin", "gbc_bios.bin", "gba_bios.bin", "lynxboot.img",
+                 "sc64menu.n64", "n64flashcartmenu.n64", "menu.bin", "neon64bu.rom",
+                 "sodium64.z64", "gb.v64", "gbc.v64", "smsplus64.z64", "press-f.z64",
+                 "fds.bin", "grom.bin", "intvexec1.bin", "012.bin",
+                 "syscard1.pce", "syscard2.pce", "syscard3.pce"}
+# Jailbreak SD layouts. Each system maps to (folder aliases to look for on the card,
+# fallback folder name). Real folder names ship inside the firmware ZIP, so the
+# planner reuses whatever matching folder already exists on the card.
+JB_LAYOUTS = {
+    # SummerCart64 stock card (SC64 SD Card Builder): GBC/, snes_rom/ and smsPlus64/
+    # match the official card; the menu shows any folder except /menu.
+    PROFILE_SC64: {"limit": None, "folders": {
+        "Nintendo 64": (["n64", "nintendo64"], "N64"),
+        "Nintendo 64DD": (["64dd", "n64dd", "nintendo64dd"], "64DD"),
+        "Nintendo NES": (["nes", "famicom", "fc"], "NES"),
+        "Super Nintendo": (["snesrom", "snes", "supernintendo", "sfc", "superfamicom"], "snes_rom"),
+        "Game Boy": (["gbc", "gameboy", "gb", "gameboycolor"], "GBC"),
+        "Game Boy Color": (["gbc", "gameboycolor", "gameboy", "gb"], "GBC"),
+        "Sega Master System": (["smsplus64", "mastersystem", "sms"], "smsPlus64"),
+        "Sega Game Gear": (["smsplus64", "gamegear", "gg"], "smsPlus64"),
+        "Sega SG-1000": (["smsplus64", "sg1000", "sg"], "smsPlus64"),
+        "Fairchild Channel F": (["channelf", "fairchildchannelf", "chf"], "ChannelF"),
+    }},
+    # SD2SNES / FXPAK Pro: any folder in the card root works except /sd2snes (firmware)
+    PROFILE_SD2SNES: {"limit": None, "folders": {
+        "Super Nintendo": (["snes", "supernintendo", "sfc", "superfamicom", "roms", "games"], "SNES"),
+    }},
+    PROFILE_SUPERNT: {"limit": 300, "folders": {
+        "Super Nintendo": (["snes", "supernintendo", "sfc", "superfamicom"], "SNES"),
+    }},
+    PROFILE_MEGASG: {"limit": 300, "folders": {
+        "Sega Genesis": (["genesis", "megadrive", "segagenesis", "md"], "GENESIS"),
+        "Sega Master System": (["mastersystem", "sms", "segamastersystem"], "SMS"),
+        "Sega SG-1000": (["sg1000", "sg", "segasg1000", "mastersystem", "sms"], "SMS"),
+        "Sega Game Gear": (["gamegear", "gg", "segagamegear"], "GG"),
+        "ColecoVision": (["colecovision", "coleco"], "COLECO"),
+    }},
+    PROFILE_NTMINI: {"limit": 800, "folders": {
+        "Nintendo NES": (["nes", "famicom", "fc"], "NES"),
+        "Famicom Disk System": (["fds", "famicomdisksystem", "disksystem", "nes", "famicom"], "NES"),
+        "Game Boy": (["gb", "gameboy"], "GB"),
+        "Game Boy Color": (["gbc", "gameboycolor"], "GBC"),
+        "Sega Genesis": (["genesis", "megadrive", "segagenesis", "md"], "GENESIS"),
+        "Sega Master System": (["mastersystem", "sms", "segamastersystem"], "SMS"),
+        "Sega SG-1000": (["sg1000", "sg", "segasg1000", "mastersystem", "sms"], "SMS"),
+        "Sega Game Gear": (["gamegear", "gg", "segagamegear"], "GG"),
+        "ColecoVision": (["colecovision", "coleco"], "COLECO"),
+        "Atari 2600": (["atari2600", "a2600", "2600"], "A2600"),
+        "Atari 7800": (["atari7800", "a7800", "7800"], "A7800"),
+        "Intellivision": (["intellivision", "intv"], "INTV"),
+        "Watara Supervision": (["supervision", "watarasupervision", "sv"], "SUPERVISION"),
+        "Megaduck": (["megaduck", "duck"], "MEGADUCK"),
+    }},
+}
+# BIOS files (inside /BIOS on the card) that the Nt mini Noir cores require
+NTMINI_BIOS = {
+    "Game Boy": ["dmgbios.bin"], "Game Boy Color": ["gbcbios.bin"],
+    "Atari 7800": ["7800bios.bin"], "ColecoVision": ["colbios.bin"],
+    "Intellivision": ["grom.bin", "intvexec1.bin"], "Famicom Disk System": ["fds.bin"],
+}
+JB_SKIP_DIRS = {"bios", "font", "fonts", "saves", "copysnes", "copynes", "system", "menu",
+                "sd2snes"}
+# Emulator file (in /menu/emulators) the N64FlashcartMenu needs for each system
+SC64_EMULATORS = {
+    "Nintendo NES": "neon64bu.rom", "Super Nintendo": "sodium64.z64",
+    "Game Boy": "gb.v64", "Game Boy Color": "gbc.v64",
+    "Sega Master System": "smsPlus64.z64", "Sega Game Gear": "smsPlus64.z64",
+    "Sega SG-1000": "smsPlus64.z64", "Fairchild Channel F": "Press-F.z64",
+}
+# File extensions the menu / its emulators recognise
+SC64_EXTS = {
+    "Nintendo 64": {".z64", ".v64", ".n64"}, "Nintendo 64DD": {".ndd"},
+    "Nintendo NES": {".nes"}, "Super Nintendo": {".sfc", ".smc"},
+    "Game Boy": {".gb"}, "Game Boy Color": {".gbc"},
+    "Sega Master System": {".sms"}, "Sega Game Gear": {".gg"}, "Sega SG-1000": {".sg"},
+    "Fairchild Channel F": {".chf"},
+}
+SAVE_EXTS = {".sav", ".eep", ".sra", ".fla", ".srm", ".mpk"}
+SD2SNES_EXTS = {".sfc", ".smc", ".swc", ".fig", ".bs"}
+# Files the FXPAK / SD2SNES looks for next to a ROM (same base name)
+SD2SNES_SIDECARS = {".srm", ".msu", ".cht", ".bml", ".ips", ".bps", ".rtc"}
+PROFILE_LIMITS = {p: v["limit"] for p, v in JB_LAYOUTS.items()}
+
+SUB_NONE, SUB_REGION, SUB_AZ, SUB_AUTO = (
+    "No subfolders", "By region", "A-Z", "A-Z when a folder is large")
+SUB_REGION_AZ = "By region, then A-Z"
+SUB_GROUPS = "A-Z in letter groups (A-D, E-H...)"
+SUB_TYPE = "By release type (Official, Hacks, Betas...)"
+DEVICE_SUBS = [SUB_AUTO, SUB_NONE, SUB_AZ, SUB_GROUPS, SUB_REGION, SUB_REGION_AZ, SUB_TYPE]
+LETTER_GROUPS = ["A-D", "E-H", "I-L", "M-P", "Q-T", "U-Z"]
+SPLIT_LIMIT = 1000  # Pocket's file browser gets slow with huge folders
+
+
+def limit_for(profile):
+    """Max sensible files per folder for a device (None = unlimited)."""
+    return SPLIT_LIMIT if profile == PROFILE_POCKET else PROFILE_LIMITS.get(profile)
+
+SCENE_REGIONS = {
+    "usa": "USA", "ntscu": "USA", "eur": "Europe", "pal": "Europe", "pale": "Europe",
+    "europe": "Europe", "jpn": "Japan", "jap": "Japan", "ntscj": "Japan",
+    "japan": "Japan", "kor": "Korea", "aus": "Australia", "ger": "Germany",
+    "fra": "France", "spa": "Spain", "ita": "Italy", "multi": "World", "world": "World",
+}
+
+STRUCT_SYSTEM, STRUCT_REGION, STRUCT_AZ = "System", "System / Region", "System / A-Z"
+STRUCT_REGION_AZ, STRUCT_GROUPS, STRUCT_TYPE = (
+    "System / Region / A-Z", "System / A-Z groups", "System / Release type")
+STRUCTURES = [STRUCT_SYSTEM, STRUCT_REGION, STRUCT_REGION_AZ, STRUCT_AZ, STRUCT_GROUPS, STRUCT_TYPE]
+DUP_KEEP, DUP_SKIP, DUP_FOLDER = "Keep with the rest", "Skip them", "Move to _Duplicates"
+DUP_OPTIONS = [DUP_KEEP, DUP_SKIP, DUP_FOLDER]
+
+
+# --------------------------------------------------------------------------
+# Model + helpers (no GUI code here)
+# --------------------------------------------------------------------------
+@dataclass
+class Rom:
+    path: Path
+    system: str
+    size: int
+    region: str
+    companions: list = field(default_factory=list)  # extra files of a disc set
+    dup_of: str = ""
+    uid: int = 0
+    hdr: str = ""   # NES header kind: "nes2", "ines" or "bad"
+    how: str = ""   # how the system was identified (Header, Extension, ...)
+    note: str = ""  # detail about the identification
+
+
+def safe(name: str) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "_", name).strip().rstrip(".") or "_"
+
+
+def human(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def parse_region(name: str) -> str:
+    found = []
+    for tag in re.findall(r"\(([^)]*)\)", name):
+        for part in re.split(r"[,/]", tag):
+            region = REGION_MAP.get(part.strip().lower())
+            if region and region not in found:
+                found.append(region)
+    if not found and " " not in name:  # scene style: Title_USA_GBA-GROUP
+        toks = [t.lower() for t in re.split(r"[._-]+", name)]
+        for i, t in enumerate(toks):
+            if t == "ntsc" and i + 1 < len(toks):
+                t += toks[i + 1]
+            region = SCENE_REGIONS.get(t)
+            if region and region not in found:
+                found.append(region)
+    if not found:
+        return "Unknown"
+    if len(found) <= 2:
+        return "/".join(found)
+    return "World"
+
+
+def letter_group(name: str) -> str:
+    """'A-D', 'E-H', ... for the first letter of a title ('#' for digits and symbols)."""
+    ch = letter_of(name)
+    for g in LETTER_GROUPS:
+        if g[0] <= ch <= g[-1]:
+            return g
+    return "#"
+
+
+_TYPE_RULES = [  # (folder, regex over the bracketed tags of a release name)
+    ("Hacks & Translations", r"\bhack\b|\btranslat|\bt[+-][a-z]{2,3}\b|\bfan[ -]?(patch|trans)|\bpatched\b"),
+    ("Homebrew", r"\bhomebrew\b|\baftermarket\b|\bhb\b"),
+    ("Betas & Prototypes", r"\bbeta\b|\bproto(type)?\b|\bsample\b|\bkiosk\b|\bpre-?release\b"),
+    ("Demos", r"\bdemo\b|\bpromo\b|\bpreview\b"),
+    ("Unlicensed", r"\bunl\b|\bunlicensed\b|\bpirate\b"),
+]
+
+
+def release_type(stem: str) -> str:
+    """Official / Hacks / Homebrew / Betas... guessed from tags like (Beta) or [T+Eng]."""
+    tags = " ".join(re.findall(r"[\(\[]([^\)\]]*)[\)\]]", stem)).lower()
+    for folder, pat in _TYPE_RULES:
+        if re.search(pat, tags):
+            return folder
+    return "Official"
+
+
+def letter_of(name: str) -> str:
+    for ch in name:
+        if ch.isdigit():
+            return "#"
+        if ch.isalpha():
+            return ch.upper() if ch.isascii() else "#"
+    return "#"
+
+
+def guess_from_folders(path: Path, root: Path):
+    for parent in path.parents:
+        key = re.sub(r"[^a-z0-9]", "", parent.name.lower())
+        if key in FOLDER_ALIASES:
+            return FOLDER_ALIASES[key]
+        if parent == root:
+            break
+        hit = system_from_name(parent.name)  # e.g. "Game (USA) (TurboGrafx-CD)/"
+        if hit:
+            return hit[0]
+    return None
+
+
+def read_refs(path: Path) -> list:
+    """Files referenced by a .cue or .gdi sheet."""
+    names = []
+    try:
+        text = path.read_text(errors="ignore")
+        if path.suffix.lower() == ".cue":
+            for m in re.finditer(r'FILE\s+(?:"([^"]+)"|(\S+))', text, re.I):
+                names.append(m.group(1) or m.group(2))
+        else:  # .gdi
+            for line in text.splitlines()[1:]:
+                parts = shlex.split(line)
+                if len(parts) >= 5:
+                    names.append(parts[4])
+    except (OSError, ValueError):
+        pass
+    out = []
+    for n in names:
+        p = path.parent / n
+        if p != path and p.is_file() and p not in out:
+            out.append(p)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Console identification: release-name tags + file-format (header) sniffing
+# --------------------------------------------------------------------------
+NAME_TOKENS = dict(FOLDER_ALIASES)
+NAME_TOKENS.update({
+    "gen": "Sega Genesis", "scd": "Sega CD", "sat": "Sega Saturn", "32x": "Sega 32X",
+    "ndsi": "Nintendo DS",
+    "dsi": "Nintendo DS", "gcn": "Nintendo GameCube & Wii", "nsw": "Nintendo Switch",
+    "virtualboy": "Virtual Boy", "vb": "Virtual Boy",
+})
+# Tags that mention a console without meaning the ROM is for it
+_SKIP_TAG_WORDS = ("compat", "enhanc", "sgb", "virtual console", "switch online",
+                   "classic mini", "collection", "pocket", "wii u", "e-reader")
+_VENDORS = {"nintendo", "sega", "sony", "atari", "nec", "snk", "bandai", "coleco", "mattel"}
+
+
+def system_from_name(stem: str):
+    """Console hinted by the release name -> (system, matched text) or None."""
+    for tag in re.findall(r"[\(\[]([^\)\]]*)[\)\]]", stem):
+        low = tag.lower()
+        if any(w in low for w in _SKIP_TAG_WORDS):
+            continue
+        whole = re.sub(r"[^a-z0-9]", "", low)
+        if whole in NAME_TOKENS:
+            return NAME_TOKENS[whole], tag.strip()
+        for part in re.split(r"[,/;+&]", tag):
+            k = re.sub(r"[^a-z0-9]", "", part.lower())
+            if k in NAME_TOKENS:
+                return NAME_TOKENS[k], part.strip()
+    if " " not in stem:  # scene style: Title_USA_GBA-GROUP
+        m = re.fullmatch(r"(.+)-([A-Za-z0-9]{2,20})", stem)
+        if m:
+            for t in reversed(re.split(r"[._-]+", m.group(1))[-4:]):
+                if t.lower() in NAME_TOKENS:
+                    return NAME_TOKENS[t.lower()], t
+    segs = [x.strip() for x in stem.split(" - ")]
+    if len(segs) >= 2:  # "GBA - Title" or "Nintendo - Game Boy Advance - Title"
+        cands = [segs[0], segs[0] + segs[1]]
+        if segs[0].lower() in _VENDORS:
+            cands.append(segs[1])
+        for cand in cands:
+            k = re.sub(r"[^a-z0-9]", "", cand.lower())
+            if k in NAME_TOKENS and (len(k) >= 3 or cand.isupper()):
+                return NAME_TOKENS[k], cand
+    return None
+
+
+_GB_LOGO = bytes.fromhex("CEED6666CC0D000B")
+_SNES_EXTS = {".sfc", ".smc", ".swc", ".fig", ".bin", ".rom", ".img", ".dat", ""}
+_DISC_EXTS = {".iso", ".bin", ".img"}
+_PCECD_SIG = b"PC Engine CD-ROM SYSTEM"
+
+
+def _pcecd_in_refs(files):
+    """PC Engine CD boot sector signature in the data track of a cue sheet."""
+    for p in files:
+        try:
+            with open(p, "rb") as fh:
+                if _PCECD_SIG in fh.read(0x10200):
+                    return (["TurboGrafx-CD"], "PC Engine CD-ROM system header")
+        except OSError:
+            pass
+    return None
+
+
+def _looks_snes(head: bytes, size: int) -> bool:
+    hdr = 512 if size % 1024 == 512 else 0
+    for off in (0x7FDC, 0xFFDC, 0x40FFDC):
+        o = off + hdr
+        if o + 4 <= len(head):
+            comp = head[o] | (head[o + 1] << 8)
+            chk = head[o + 2] | (head[o + 3] << 8)
+            if comp ^ chk == 0xFFFF and comp not in (0, 0xFFFF):
+                return True
+    return False
+
+
+def sniff_bytes(head: bytes, size: int, ext: str):
+    """Identify a cartridge-style ROM from its header -> ([systems], note) or None."""
+    n = len(head)
+    if head[:4] == b"NES\x1a":
+        return ["Nintendo NES"], "iNES header"
+    if head[:4] == b"UNIF":
+        return ["Nintendo NES"], "UNIF header"
+    if head[:4] == b"FDS\x1a" or head[1:15] == b"*NINTENDO-HVC*":
+        return ["Famicom Disk System"], "FDS disk header"
+    if head[:4] == b"LYNX":
+        return ["Atari Lynx"], "Lynx header"
+    if head[1:10] == b"ATARI7800":
+        return ["Atari 7800"], "A78 header"
+    if head[:16] in (b"COPYRIGHT BY SNK", b" LICENSED BY SNK"):
+        color = n > 0x23 and head[0x23] == 0x10
+        return (["Neo Geo Pocket Color"] if color else ["Neo Geo Pocket"]), "SNK header"
+    n64 = {b"\x80\x37\x12\x40": "z64", b"\x37\x80\x40\x12": "v64",
+           b"\x40\x12\x37\x80": "n64"}.get(head[:4])
+    if n64:
+        return ["Nintendo 64"], f"N64 header ({n64} byte order)"
+    if n > 0xB3 and head[4:8] == b"\x24\xff\xae\x51" and head[0xB2] == 0x96:
+        return ["Game Boy Advance"], "GBA header"
+    if n > 0xC4 and head[0xC0:0xC4] == b"\x24\xff\xae\x51":
+        return ["Nintendo DS"], "NDS header"
+    if head[0x100:0x104] in (b"NCSD", b"NCCH"):
+        return ["Nintendo 3DS"], "3DS header"
+    if n > 0x144 and head[0x104:0x10C] == _GB_LOGO:
+        flag = head[0x143]
+        if flag == 0xC0:
+            return ["Game Boy Color"], "CGB-only header"
+        if flag == 0x80:
+            return ["Game Boy Color", "Game Boy"], "GB/GBC header"
+        return ["Game Boy", "Game Boy Color"], "DMG header"
+    if head[0x100:0x104] == b"SEGA":
+        tag = head[0x100:0x120]
+        if b"32X" in tag:
+            return ["Sega 32X"], "Sega 32X header"
+        if b"MEGA DRIVE" in tag or b"GENESIS" in tag or b"PICO" in tag:
+            return ["Sega Genesis"], "Mega Drive header"
+    if n >= 512 and head[8:10] == b"\xaa\xbb":
+        return ["Sega Genesis"], "SMD header"
+    for off in (0x7FF0, 0x3FF0, 0x1FF0):
+        for pad in (0, 512):
+            o = off + pad
+            if head[o:o + 8] == b"TMR SEGA":
+                region = head[o + 15] >> 4
+                return (["Sega Game Gear"] if region >= 5 else ["Sega Master System"]), \
+                    f"Sega header (region code {region})"
+    if ext in _SNES_EXTS and size >= 0x8000 and _looks_snes(head, size):
+        return ["Super Nintendo"], "SNES header checksum"
+    return None
+
+
+def sniff_container(head: bytes):
+    if head[:4] == b"CISO":
+        return ["Sony PSP"], "CSO image"
+    if head[:4] == b"\x00PBP":
+        return ["Sony PSP"], "PBP package"
+    if head[:4] in (b"WBFS", b"RVZ\x01", b"WIA\x01", b"\x01\xc0\x0b\xb1"):
+        return ["Nintendo GameCube & Wii"], "GameCube/Wii image"
+    if head[0x1C:0x20] == b"\xc2\x33\x9f\x3d" or head[0x18:0x1C] == b"\x5d\x1c\x9e\xa3":
+        return ["Nintendo GameCube & Wii"], "GameCube/Wii disc header"
+    return None
+
+
+def sniff_chd(f):
+    """CHD metadata: GD-ROM => Dreamcast, DVD => PS2 / GameCube / Wii."""
+    f.seek(0)
+    h = f.read(124)
+    if h[:8] != b"MComprHD":
+        return None
+    version = int.from_bytes(h[12:16], "big")
+    off = int.from_bytes(h[48:56], "big") if version == 5 else int.from_bytes(h[36:44], "big")
+    for _ in range(64):
+        if not off:
+            break
+        f.seek(off)
+        m = f.read(16)
+        if len(m) < 16:
+            break
+        tag = m[:4]
+        if tag in (b"CHGD", b"CHGT"):
+            return ["Sega Dreamcast"], "CHD GD-ROM"
+        if tag == b"DVD ":
+            return ["Sony PlayStation 2", "Nintendo GameCube & Wii"], "CHD DVD image"
+        off = int.from_bytes(m[8:16], "big")
+    return None
+
+
+def _disc_layout(f):
+    f.seek(0)
+    h = f.read(24)
+    if h[:12] == b"\x00" + b"\xff" * 10 + b"\x00":  # raw 2352-byte sectors
+        return (2352, 16 if h[15] == 1 else 24)
+    return (2048, 0)
+
+
+def _read_user(f, lba, layout, n=2048):
+    ss, uo = layout
+    f.seek(lba * ss + uo)
+    return f.read(n)
+
+
+def _iso_root(f, pvd, layout):
+    rec = pvd[156:190]
+    extent = int.from_bytes(rec[2:6], "little")
+    dsize = int.from_bytes(rec[10:14], "little")
+    out = {}
+    for sec in range(min(max(math.ceil(dsize / 2048), 1), 32)):
+        data = _read_user(f, extent + sec, layout)
+        pos = 0
+        while pos + 34 <= len(data) and data[pos]:
+            nl = data[pos + 32]
+            name = data[pos + 33:pos + 33 + nl].decode("ascii", "ignore").upper()
+            out[name] = (int.from_bytes(data[pos + 2:pos + 6], "little"),
+                         int.from_bytes(data[pos + 10:pos + 14], "little"))
+            pos += data[pos]
+    return out
+
+
+def sniff_disc(f, size):
+    layout = _disc_layout(f)
+    s0 = _read_user(f, 0, layout, 0x20)
+    if s0[:15] == b"SEGA SEGASATURN":
+        return ["Sega Saturn"], "Saturn disc header"
+    if s0[:14] == b"SEGADISCSYSTEM":
+        return ["Sega CD"], "Sega CD disc header"
+    if s0[:15] == b"SEGA SEGAKATANA":
+        return ["Sega Dreamcast"], "Dreamcast disc header"
+    pvd = _read_user(f, 16, layout)
+    if pvd[:6] != b"\x01CD001":
+        return None
+    entries = _iso_root(f, pvd, layout)
+    if "PSP_GAME" in entries or "UMD_DATA.BIN" in entries:
+        return ["Sony PSP"], "UMD disc (PSP_GAME)"
+    for name, (extent, fsize) in entries.items():
+        if name.startswith("SYSTEM.CNF"):
+            txt = _read_user(f, extent, layout)[:max(fsize, 1)]
+            if re.search(rb"BOOT2\s*=", txt):
+                return ["Sony PlayStation 2"], "SYSTEM.CNF (BOOT2)"
+            if re.search(rb"BOOT\s*=", txt):
+                return ["Sony PlayStation"], "SYSTEM.CNF (BOOT)"
+    if pvd[8:40].decode("ascii", "ignore").strip().upper().startswith("PLAYSTATION"):
+        return ["Sony PlayStation"], "PlayStation disc header"
+    return None
+
+
+def sniff_zip(path: Path):
+    try:
+        with zipfile.ZipFile(path) as zf:
+            infos = sorted((i for i in zf.infolist() if not i.is_dir()),
+                           key=lambda i: -i.file_size)
+            for info in infos[:8]:
+                ext = Path(info.filename).suffix.lower()
+                if ext not in EXT_TO_SYSTEM and ext not in {".bin", ".rom", ".img", ".iso"}:
+                    continue
+                with zf.open(info) as fh:
+                    head = fh.read(0x10200)
+                inner = Path(info.filename).name
+                res = sniff_bytes(head, info.file_size, ext) or sniff_container(head)
+                if res:
+                    return res[0], f"{res[1]} inside {inner}", "Archive"
+                if ext in EXT_TO_SYSTEM:
+                    return [EXT_TO_SYSTEM[ext]], f"{ext} file inside {inner}", "Archive"
+    except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError, ValueError):
+        pass
+    return None
+
+
+def sniff_path(path: Path):
+    """Identify by file contents -> ([systems], note, how) or None."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".zip":
+            return sniff_zip(path)
+        if ext in (".7z", ".rar"):
+            return sniff_archive(path)
+        target = path
+        if ext in (".cue", ".gdi"):
+            refs = read_refs(path)
+            if not refs:
+                return None
+            target = refs[0]
+        tsize = target.stat().st_size
+        with open(target, "rb") as f:
+            head = f.read(0x10200)
+            res = None
+            if (ext == ".cue" or target.suffix.lower() in _DISC_EXTS) and _PCECD_SIG in head:
+                res = (["TurboGrafx-CD"], "PC Engine CD-ROM system header")
+            if not res and ext == ".cue":
+                res = _pcecd_in_refs(refs[1:4])  # data track may be in a later file
+            res = res or sniff_bytes(head, tsize, target.suffix.lower()) or sniff_container(head)
+            if not res and head[:8] == b"MComprHD":
+                res = sniff_chd(f)
+            if not res and tsize >= 0x8800 and (
+                    target.suffix.lower() in _DISC_EXTS or ext in (".cue", ".gdi")):
+                res = sniff_disc(f, tsize)
+        if res:
+            return res[0], res[1], "Header"
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def identify(path: Path, root: Path, size: int, deep: bool = True):
+    """Work out the console -> (system, how, note)."""
+    ext = path.suffix.lower()
+    ext_sys = EXT_TO_SYSTEM.get(ext)
+    if ext == ".gcm" and size < 4 * 1024 * 1024:
+        ext_sys = "Sega Game Gear"  # Codemasters-mapper Game Gear ROM, not a GameCube image
+    name_hit = system_from_name(path.stem)
+    name_sys = name_hit[0] if name_hit else None
+    folder_sys = guess_from_folders(path, root)
+    if deep:
+        found = sniff_path(path)
+        if found:
+            cands, note, how = found
+            for pref in (ext_sys, name_sys, folder_sys):
+                if pref and pref in cands:
+                    return pref, how, note
+            if ext_sys and ext_sys != cands[0]:
+                note += f" (extension says {ext_sys})"
+            return cands[0], how, note
+    if ext_sys:
+        return ext_sys, "Extension", ext
+    if name_sys:
+        return name_sys, "Name tag", f"'{name_hit[1]}' in the release name"
+    if folder_sys:
+        return folder_sys, "Folder", "parent folder name"
+    return "Unknown", "", ""
+
+
+def is_support_file(name: str) -> bool:
+    n = name.lower()
+    return (n in SUPPORT_FILES or bool(re.fullmatch(r".*bios\w*\.(bin|rom|img)", n))
+            or bool(re.fullmatch(r".*_firmware_ver.*\.bin", n)))
+
+
+def nes_header(path: Path) -> str:
+    try:
+        with open(path, "rb") as f:
+            h = f.read(16)
+    except OSError:
+        return ""
+    if len(h) < 8 or h[:4] != b"NES\x1a":
+        return "bad"
+    return "nes2" if (h[7] & 0x0C) == 0x08 else "ines"
+
+
+def n64_order(path: Path) -> str:
+    """N64 ROM byte order from its first word: z64 / v64 / n64, or "bad"."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(4)
+    except OSError:
+        return ""
+    return {b"\x80\x37\x12\x40": "z64", b"\x37\x80\x40\x12": "v64",
+            b"\x40\x12\x37\x80": "n64"}.get(h, "bad")
+
+
+def is_pocket_card(root: Path) -> bool:
+    return (root / "Assets").is_dir() and (root / "Cores").is_dir()
+
+
+def _ls_files(p) -> list:
+    try:
+        return sorted(x.name.lower() for x in Path(p).iterdir() if x.is_file())
+    except OSError:
+        return []
+
+
+def _sole_pce_bios(cue: Path) -> list:
+    """Analogue Duo: a lone .pce next to a lone .cue is that game's own BIOS override."""
+    try:
+        names = list(cue.parent.iterdir())
+    except OSError:
+        return []
+    cues = [x for x in names if x.is_file() and x.suffix.lower() == ".cue"]
+    pces = [x for x in names if x.is_file() and x.suffix.lower() == ".pce"]
+    return pces if len(cues) == 1 and len(pces) == 1 else []
+
+
+class Cancelled(Exception):
+    """Raised inside a worker when the user pressed Stop."""
+
+
+def _check(cancel):
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+
+
+def scan_folder(root: Path, recursive: bool, progress=lambda n: None, deep: bool = True,
+                stage=lambda i, t: None, cancel=None) -> list:
+    candidates = []
+    card_mode = is_pocket_card(root)  # only look at Assets/<platform>/common/**
+    duo_mode = not card_mode and (root / "Assets" / "pce" / "common").is_dir()  # Analogue Duo card
+    if recursive or card_mode or duo_mode:
+        for dirpath, dirnames, filenames in os.walk(root):
+            _check(cancel)
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            if (Path(dirpath) == root and not card_mode
+                    and (any(d.lower() in ("bios", "saves", "sd2snes") for d in dirnames)
+                         or (root / "sc64menu.n64").exists())):
+                # root of a jailbreak / SC64 SD card: leave BIOS, saves, fonts, /menu alone
+                dirnames[:] = [d for d in dirnames if d.lower() not in JB_SKIP_DIRS]
+            if card_mode or duo_mode:
+                rel = Path(dirpath).relative_to(root).parts
+                if len(rel) == 0:
+                    dirnames[:] = [d for d in dirnames if d == "Assets"]
+                elif rel == ("Assets",):
+                    dirnames[:] = [d for d in dirnames if d != "_none" and (card_mode or d == "pce")]
+                elif len(rel) == 2:
+                    dirnames[:] = [d for d in dirnames if d == "common"]
+                if len(rel) < 3:
+                    continue
+                dirnames[:] = [d for d in dirnames if d.lower() != "bios"]  # System Card BIOS files
+            for fn in filenames:
+                if not fn.startswith("."):
+                    candidates.append(Path(dirpath) / fn)
+            progress(len(candidates))
+    else:
+        candidates = [p for p in root.iterdir()
+                      if p.is_file() and not p.name.startswith(".")]
+
+    known = set(EXT_TO_SYSTEM) | AMBIGUOUS_EXT
+    # With content identification on, files with an unknown / missing extension are
+    # also checked - they are kept only if their header positively identifies them.
+    candidates = [p for p in candidates
+                  if not is_support_file(p.name)
+                  and (p.suffix.lower() in known
+                       or (deep and p.suffix.lower() not in IGNORE_EXT))]
+
+    # Pass 1: disc sheets and the track files they own
+    sets, consumed = {}, set()
+    for p in candidates:
+        if p.suffix.lower() in (".cue", ".gdi"):
+            comps = read_refs(p)
+            if p.suffix.lower() == ".cue":
+                comps = comps + [b for b in _sole_pce_bios(p) if b not in comps]
+            sets[p] = comps
+            consumed.update(comps)
+
+    # Pass 2: build the ROM list and identify each console
+    roms = []
+    todo = [p for p in candidates if p not in consumed]
+    for i, p in enumerate(todo, 1):
+        _check(cancel)
+        comps = sets.get(p, [])
+        try:
+            size = p.stat().st_size + sum(c.stat().st_size for c in comps)
+        except OSError:
+            continue
+        system, how, note = identify(p, root, size, deep)
+        if p.suffix.lower() not in known and how not in ("Header", "Archive"):
+            continue
+        rom = Rom(p, system, size, parse_region(p.name), comps, how=how, note=note)
+        if p.suffix.lower() == ".nes":
+            rom.hdr = nes_header(p)
+        elif system == "Nintendo 64" and p.suffix.lower() not in ARCHIVE_EXT:
+            rom.hdr = n64_order(p)
+        roms.append(rom)
+        if i % 25 == 0:
+            stage(i, len(todo))
+    return roms
+
+
+def md5_file(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_duplicates(roms: list, progress=lambda d, t: None, cancel=None) -> bool:
+    """Mark exact duplicates. Returns False when stopped early."""
+    for r in roms:
+        r.dup_of = ""
+    by_size = {}
+    for r in roms:
+        if not r.companions and r.size > 0:
+            by_size.setdefault(r.size, []).append(r)
+    groups = [g for g in by_size.values() if len(g) > 1]
+    total, done, seen = sum(len(g) for g in groups), 0, {}
+    for g in groups:
+        for r in g:
+            if cancel is not None and cancel.is_set():
+                return False
+            try:
+                key = (r.size, md5_file(r.path))
+                if key in seen:
+                    r.dup_of = str(seen[key].path)
+                else:
+                    seen[key] = r
+            except OSError:
+                pass
+            done += 1
+            progress(done, total)
+    return True
+
+
+def read_card(root):
+    """Inspect a Pocket SD card: installed cores, their platform ids and extensions."""
+    info = {"is_card": False, "platforms": set(), "exts": {}, "cores": [],
+            "dirs": [], "exists": False, "root_files": [], "has_menu": False,
+            "emulators": [], "emulators_ini": False, "ipl": [],
+            "sd2snes": None, "duo_ready": False, "duo_bios": []}
+    if not root or not Path(root).is_dir():
+        return info
+    root = Path(root)
+    info["exists"] = True
+    try:
+        info["dirs"] = sorted(d.name for d in root.iterdir() if d.is_dir())
+    except OSError:
+        pass
+    try:
+        info["root_files"] = sorted(f.name for f in root.iterdir() if f.is_file())
+    except OSError:
+        pass
+    menu = next((root / d for d in info["dirs"] if d.lower() == "menu"), None)
+    if menu:  # SummerCart64: /menu/emulators, /menu/64ddipl, /menu/emulators.ini
+        info["has_menu"] = True
+
+        def ls(p):
+            try:
+                return sorted(x.name.lower() for x in p.iterdir() if x.is_file())
+            except OSError:
+                return []
+        for sub in ("emulators", "64ddipl"):
+            d = next((menu / x.name for x in menu.iterdir()
+                      if x.is_dir() and x.name.lower() == sub), None) if menu.is_dir() else None
+            info["emulators" if sub == "emulators" else "ipl"] = ls(d) if d else []
+        info["emulators_ini"] = "emulators.ini" in ls(menu)
+    sd = next((root / d for d in info["dirs"] if d.lower() == "sd2snes"), None)
+    if sd:  # SD2SNES / FXPAK Pro firmware folder
+        info["sd2snes"] = _ls_files(sd)
+    common = root / "Assets" / "pce" / "common"
+    if common.is_dir():  # Analogue Duo
+        info["duo_ready"] = True
+        try:
+            bios = next((x for x in common.iterdir() if x.is_dir() and x.name.lower() == "bios"), None)
+        except OSError:
+            bios = None
+        info["duo_bios"] = [n for n in _ls_files(bios) if n.endswith(".pce")] if bios else []
+    info["is_card"] = (root / "Assets").is_dir() or (root / "Cores").is_dir()
+    cores_dir = root / "Cores"
+    if not cores_dir.is_dir():
+        return info
+    for core in sorted(cores_dir.iterdir()):
+        try:
+            meta = json.loads((core / "core.json").read_text(encoding="utf-8-sig"))["core"]["metadata"]
+            ids = list(meta.get("platform_ids") or [])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        exts = set()
+        try:
+            slots = json.loads((core / "data.json").read_text(encoding="utf-8-sig"))["data"]["data_slots"]
+            for slot in slots:
+                if "bios" in str(slot.get("name", "")).lower():
+                    continue
+                for e in slot.get("extensions") or []:
+                    exts.add("." + str(e).lower().lstrip("."))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        info["cores"].append(core.name)
+        for pid in ids:
+            info["platforms"].add(pid)
+            info["exts"].setdefault(pid, set()).update(exts)
+    return info
+
+
+def name_prefix(rom: Rom, n: int = 3) -> str:
+    t = re.sub(r"[^A-Za-z0-9]", "", rom.path.stem)[:n]
+    return (t[:1].upper() + t[1:].lower()) or "_"
+
+
+class Planner:
+    """Decides where every ROM goes for the chosen device profile."""
+
+    def __init__(self, profile, structure, dup_policy, card, roms, game_folders=False,
+                 extract=False, by_maker=False):
+        self.profile, self.structure, self.dup_policy = profile, structure, dup_policy
+        self.game_folders = game_folders
+        self.extract = extract  # archives get unpacked, so they are not a problem
+        self.by_maker = by_maker  # Generic profile: Manufacturer / System / ...
+        self.card = card or {"is_card": False, "platforms": set(), "exts": {}, "cores": [],
+                             "dirs": [], "exists": False}
+        self.limit = limit_for(profile)
+        self.counts = Counter()
+        self.chunk_label = {}  # id(rom) -> sub-range folder name for oversized folders
+        if profile == PROFILE_GENERIC:
+            return
+        placed = []
+        for r in roms:
+            if r.dup_of and dup_policy != DUP_KEEP:
+                continue
+            pid = self.platform_id(r.system)
+            if pid:
+                self.counts[pid] += 1
+                placed.append((r, pid))
+        if self.limit:
+            groups = defaultdict(list)
+            for r, pid in placed:
+                groups[(pid, self._base_sub(r, pid))].append(r)
+            for items in groups.values():
+                if len(items) <= self.limit:
+                    continue
+                items.sort(key=lambda r: r.path.stem.lower())
+                parts = math.ceil(len(items) / self.limit)
+                size = math.ceil(len(items) / parts)
+                chunks = [items[i:i + size] for i in range(0, len(items), size)]
+                for n in range(3, 13):  # one prefix width for the whole folder
+                    labels = [f"{name_prefix(c[0], n)}-{name_prefix(c[-1], n)}" for c in chunks]
+                    if len(set(labels)) == len(labels) and all(
+                            name_prefix(c[0], n) != name_prefix(c[-1], n) for c in chunks):
+                        break
+                else:
+                    labels = [f"{name_prefix(c[0], 12)}-{name_prefix(c[-1], 12)}" for c in chunks]
+                    if len(set(labels)) != len(labels):
+                        labels = [f"{lab} {i + 1}" for i, lab in enumerate(labels)]
+                for chunk, label in zip(chunks, labels):
+                    for r in chunk:
+                        self.chunk_label[id(r)] = label
+
+    def platform_id(self, system):
+        """Pocket platform id, or the device folder name for jailbreak profiles."""
+        if self.profile == PROFILE_DUO:
+            return "pce" if system in ("TurboGrafx-16", "TurboGrafx-CD") else None
+        if self.profile == PROFILE_POCKET:
+            cands = POCKET_PLATFORMS.get(system)
+            if not cands:
+                return None
+            for c in cands:
+                if c in self.card["platforms"]:
+                    return c
+            return cands[0]
+        layout = JB_LAYOUTS.get(self.profile)
+        if layout:
+            spec = layout["folders"].get(system)
+            if not spec:
+                return None
+            aliases, default = spec
+            for alias in aliases:  # reuse a folder that already exists on the card
+                for d in self.card["dirs"]:
+                    if re.sub(r"[^a-z0-9]", "", d.lower()) == alias:
+                        return d
+            return default
+        return None
+
+    def _region_dir(self, rom):
+        region = rom.region.replace("/", "-")
+        return "Unknown Region" if region == "Unknown" else safe(region)
+
+    def _base_sub(self, rom, key):
+        s = self.structure
+        if s in (SUB_REGION_AZ, STRUCT_REGION_AZ):
+            return f"{self._region_dir(rom)}/{letter_of(rom.path.stem)}"
+        if s in (SUB_GROUPS, STRUCT_GROUPS):
+            return letter_group(rom.path.stem)
+        if s in (SUB_TYPE, STRUCT_TYPE):
+            return release_type(rom.path.stem)
+        if s in (SUB_REGION, STRUCT_REGION):
+            return self._region_dir(rom)
+        if s in (SUB_AZ, STRUCT_AZ) or (
+                s == SUB_AUTO and self.limit and self.counts[key] > self.limit):
+            return letter_of(rom.path.stem)
+        return None
+
+    def rel_dir(self, rom):
+        """Folder (relative to the library / SD root) or None to skip."""
+        sysname = "_Unknown" if rom.system == "Unknown" else safe(rom.system)
+        if rom.dup_of:
+            if self.dup_policy == DUP_SKIP:
+                return None
+            if self.dup_policy == DUP_FOLDER:
+                return Path("_Duplicates") / sysname
+        if self.profile == PROFILE_GENERIC:
+            base, key = Path(sysname), sysname
+            if self.by_maker and rom.system != "Unknown":
+                base = Path(safe(maker_of(rom.system))) / sysname
+        else:
+            pid = self.platform_id(rom.system)
+            if pid is None:
+                return None
+            base = (Path("Assets") / pid / "common"
+                    if self.profile in (PROFILE_POCKET, PROFILE_DUO) else Path(pid))
+            key = pid
+        sub = self._base_sub(rom, key)
+        if sub:
+            base = base / sub
+        label = self.chunk_label.get(id(rom))
+        out = base / label if label else base
+        if self.game_folders and self.profile == PROFILE_SC64:
+            out = out / safe(rom.path.stem)  # stock layout: one folder per game
+        return out
+
+    def _sc64_warning(self, rom, ext):
+        if ext in (".7z", ".rar"):
+            return "Extract first - the menu only opens .zip"
+        if ext == ".zip":
+            return ""  # the menu browses and extracts zip archives itself
+        system = rom.system
+        if system == "Nintendo 64":
+            if rom.hdr == "bad":
+                return "Not a valid N64 ROM header"
+            if rom.hdr in ("z64", "v64", "n64") and ext in (".z64", ".v64", ".n64") \
+                    and ext != "." + rom.hdr:
+                return f"Extension {ext} but the data is .{rom.hdr} byte order"
+            if rom.size % 4:
+                return "Size isn't a multiple of 4 - bad dump?"
+            if rom.size > 64 * 1024 * 1024:
+                return "Larger than 64 MiB"
+        if system == "Nintendo NES" and rom.hdr == "bad":
+            return "No iNES header (Neon64 needs one)"
+        exts = SC64_EXTS.get(system)
+        if exts and ext not in exts:
+            return "Menu expects " + "/".join(sorted(exts))
+        card = self.card
+        if card.get("has_menu"):
+            emu = SC64_EMULATORS.get(system)
+            if emu and not card.get("emulators_ini") and emu.lower() not in card.get("emulators", []):
+                return f"{emu} missing from menu/emulators"
+            if system == "Nintendo 64DD" and not card.get("ipl"):
+                return "No 64DD IPL in menu/64ddipl"
+        return ""
+
+    def _duo_warning(self, rom, ext):
+        if ext in ARCHIVE_EXT:
+            return "Unzip first - the Duo reads loose files"
+        if rom.system == "TurboGrafx-CD":
+            if ext != ".cue":
+                return "Duo needs a .cue + .bin set (one folder per game)"
+            return ""
+        if ext not in (".pce", ".sgx"):
+            return "Rename to .pce (.sgx forces SuperGrafx)"
+        if rom.size % 8192 == 512:
+            return "Has a 512-byte copier header - headerless is safer"
+        return ""
+
+    def _sd2snes_warning(self, rom, ext):
+        if ext in ARCHIVE_EXT:
+            return "Extract first - the cart reads loose ROM files"
+        if rom.system == "Super Nintendo":
+            if ext not in SD2SNES_EXTS:
+                return "Unusual extension - rename to .sfc"
+            if rom.size > 16 * 1024 * 1024:
+                return "Larger than 128 Mbit"
+            files = self.card.get("sd2snes")
+            if ext == ".bs" and files is not None and "bsxbios.bin" not in files:
+                return "Satellaview needs sd2snes/bsxbios.bin"
+            if rom.size % 1024 == 512:
+                return "Has a 512-byte copier header"
+        pid = self.platform_id(rom.system)
+        if self.card.get("exists") and pid and pid not in self.card["dirs"]:
+            return f"Folder '{pid}' will be created"
+        return ""
+
+    def warning(self, rom):
+        if self.profile == PROFILE_GENERIC:
+            return ""
+        ext = rom.path.suffix.lower()
+        if self.extract and ext in ARCHIVE_EXT:
+            return ""
+        if self.profile == PROFILE_DUO:
+            return self._duo_warning(rom, ext)
+        if self.profile == PROFILE_SD2SNES:
+            return self._sd2snes_warning(rom, ext)
+        if self.profile == PROFILE_SC64:
+            return self._sc64_warning(rom, ext)
+        if ext in ARCHIVE_EXT:
+            return "Unzip first - device can't read archives"
+        pid = self.platform_id(rom.system)
+        if self.profile == PROFILE_POCKET:
+            if self.card["is_card"]:
+                if pid and self.card["platforms"] and pid not in self.card["platforms"]:
+                    return f"No '{pid}' core installed"
+                exts = self.card["exts"].get(pid)
+                if exts and ext not in exts and not rom.companions:
+                    return f"Core doesn't list {ext}"
+            return ""
+        if self.card.get("exists") and pid and pid not in self.card["dirs"]:
+            return f"Folder '{pid}' will be created"
+        if self.profile == PROFILE_NTMINI:
+            if rom.system == "Intellivision" and ext != ".intv":
+                return "Needs INTV2 (.intv) format"
+            if rom.system == "Famicom Disk System" and rom.size % 65500:
+                return "FDS image has a header (needs N x 65500 bytes)"
+            if rom.system == "Nintendo NES":
+                if rom.hdr == "bad":
+                    return "No iNES header"
+                if rom.hdr == "ines":
+                    return "iNES 1.0 header - NES 2.0 advised"
+        return ""
+
+    def skip_text(self, rom):
+        if rom.dup_of and self.dup_policy == DUP_SKIP:
+            return "Duplicate - skipped"
+        if rom.system == "Unknown":
+            return "Needs a system"
+        return "Not supported on this device"
+
+
+def unique_file(p: Path) -> Path:
+    if not p.exists():
+        return p
+    n = 1
+    while True:
+        cand = p.with_name(f"{p.stem} ({n}){p.suffix}")
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+def unique_dir(p: Path) -> Path:
+    cand, n = p, 0
+    while cand.exists():
+        n += 1
+        cand = p.with_name(f"{p.name} ({n})")
+    return cand
+
+
+def prune_empty(start: Path, stop: Path):
+    """Remove empty folders from `start` upward, never touching `stop`."""
+    try:
+        stop = stop.resolve()
+    except OSError:
+        return
+    cur = start
+    while True:
+        try:
+            resolved = cur.resolve()
+            if resolved == stop or stop not in resolved.parents:
+                break
+            cur.rmdir()  # only succeeds when empty
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def prune_limit(src: Path, root: Path, protect_top: bool = False) -> Path:
+    """Never prune a Pocket platform's 'common' folder (or, on jailbreak cards,
+    the top-level system folders the firmware looks for)."""
+    if protect_top:
+        try:
+            rel = src.relative_to(root)
+            if len(rel.parts) >= 2:
+                return root / rel.parts[0]
+        except ValueError:
+            pass
+    try:
+        rel = src.relative_to(root / "Assets")
+        if len(rel.parts) >= 3 and rel.parts[1] == "common":
+            return root / "Assets" / rel.parts[0] / "common"
+    except ValueError:
+        pass
+    return root
+
+
+def migrate_saves(src: Path, dst: Path, root: Path, log: list):
+    """The Pocket mirrors Assets/ in Saves/, so saves must follow moved ROMs."""
+    try:
+        old = src.relative_to(root / "Assets")
+        new = dst.relative_to(root / "Assets")
+    except ValueError:
+        return
+    if len(old.parts) < 3 or old.parts[1] != "common" or len(new.parts) < 3 or new.parts[1] != "common":
+        return
+    old_dir, new_dir = root / "Saves" / old.parent, root / "Saves" / new.parent
+    if not old_dir.is_dir():
+        return
+    try:
+        for f in list(old_dir.iterdir()):
+            if f.is_file() and f.stem == src.stem:
+                target = new_dir / (dst.stem + f.suffix)
+                if target == f or target.exists():
+                    continue
+                new_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(f), str(target))
+                log.append({"op": "move", "src": str(f), "dst": str(target)})
+        prune_empty(old_dir, root / "Saves" / old.parts[0] / "common")
+    except OSError:
+        pass
+
+
+def migrate_saves_sc64(src: Path, dst: Path, log: list):
+    """N64FlashcartMenu keeps <ROM name>.sav in a 'saves' folder next to the ROM
+    (or beside it when that setting is off). Move saves along with the ROM."""
+    try:
+        for folder, in_saves in ((src.parent / "saves", True), (src.parent, False)):
+            if not folder.is_dir():
+                continue
+            target_dir = dst.parent / "saves" if in_saves else dst.parent
+            for f in list(folder.iterdir()):
+                if f.is_file() and f.stem == src.stem and f.suffix.lower() in SAVE_EXTS:
+                    target = target_dir / (dst.stem + f.suffix)
+                    if target == f or target.exists():
+                        continue
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(f), str(target))
+                    log.append({"op": "move", "src": str(f), "dst": str(target)})
+    except OSError:
+        pass
+
+
+ARCHIVE_JUNK = IGNORE_EXT | {".diz", ".sfv"}
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_7Z_PATHS = (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe",
+             "/usr/local/bin/7zz", "/opt/homebrew/bin/7zz", "/opt/homebrew/bin/7z")
+
+
+def _py7zr():
+    try:
+        import py7zr
+        return py7zr
+    except Exception:
+        return None
+
+
+def _archive_tool(ext: str):
+    """(kind, executable) of something that can read .7z / .rar, or (None, None)."""
+    for n in ("7z", "7zz", "7za", "7zr"):
+        p = shutil.which(n)
+        if p:
+            return "7z", p
+    for p in _7Z_PATHS:
+        if os.path.isfile(p):
+            return "7z", p
+    if ext == ".rar":
+        for n in ("unrar", "rar"):
+            p = shutil.which(n)
+            if p:
+                return "rar", p
+    p = shutil.which("bsdtar")
+    return ("tar", p) if p else (None, None)
+
+
+def _run(cmd, timeout=120):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                          timeout=timeout, creationflags=_NO_WINDOW)
+
+
+def archive_members(path: Path):
+    """File names inside a .zip / .7z / .rar, or None when it can't be listed."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".zip":
+            with zipfile.ZipFile(path) as zf:
+                return [i.filename for i in zf.infolist() if not i.is_dir()]
+        if ext == ".7z" and _py7zr():
+            with _py7zr().SevenZipFile(path) as z:
+                return [i.filename for i in z.list() if not i.is_directory]
+        kind, tool = _archive_tool(ext)
+        if not tool:
+            return None
+        if kind == "7z":
+            out = _run([tool, "l", "-slt", "-ba", str(path)]).stdout
+            names = []
+            for block in out.split("\n\n"):
+                kv = dict(line.split(" = ", 1) for line in block.splitlines() if " = " in line)
+                if "Path" in kv and kv.get("Folder", "-") != "+":
+                    names.append(kv["Path"])
+            return names
+        cmd = [tool, "lb", str(path)] if kind == "rar" else [tool, "-tf", str(path)]
+        return [n for n in _run(cmd).stdout.splitlines() if n and not n.endswith("/")]
+    except Exception:  # corrupt / encrypted / unsupported archive: just can't be listed
+        return None
+
+
+def sniff_archive(path: Path):
+    for n in archive_members(path) or []:
+        e = Path(n).suffix.lower()
+        if e in EXT_TO_SYSTEM:
+            return [EXT_TO_SYSTEM[e]], f"{e} file inside {Path(n).name}", "Archive"
+    return None
+
+
+def extract_to_temp(path: Path, tmp: Path):
+    ext = path.suffix.lower()
+    if ext == ".zip":
+        with zipfile.ZipFile(path) as zf:
+            for info in zf.infolist():
+                name = Path(info.filename.replace("\\", "/")).name  # never trust stored folders
+                if info.is_dir() or not name:
+                    continue
+                dst = unique_file(tmp / name)
+                with zf.open(info) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+        return
+    if ext == ".7z" and _py7zr():
+        with _py7zr().SevenZipFile(path) as z:
+            z.extractall(tmp)
+        return
+    kind, tool = _archive_tool(ext)
+    if not tool:
+        raise RuntimeError("No extractor for " + ext + " files - install 7-Zip "
+                           "(or run: pip install py7zr for .7z)")
+    if kind == "7z":
+        cmd = [tool, "x", "-y", f"-o{tmp}", str(path)]
+    elif kind == "rar":
+        cmd = [tool, "x", "-y", "-inul", str(path), str(tmp) + os.sep]
+    else:
+        cmd = [tool, "-xf", str(path), "-C", str(tmp)]
+    r = _run(cmd, timeout=3600)
+    if r.returncode not in (0, 1):
+        raise RuntimeError((r.stderr or r.stdout or "extractor failed").strip().splitlines()[-1])
+
+
+def extract_rom(path: Path, target_dir: Path, dest_root: Path, log: list) -> int:
+    """Extract the ROM files of an archive into target_dir (disc sets get their own
+    folder). Every extracted file is logged as a 'copy' so Undo removes it again."""
+    dest_root.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".rom_extract_", dir=str(dest_root)))
+    try:
+        extract_to_temp(path, tmp)
+        files = sorted(p for p in tmp.rglob("*")
+                       if p.is_file() and p.suffix.lower() not in ARCHIVE_JUNK)
+        if not files:
+            raise RuntimeError("no ROM files inside the archive")
+        out_dir = target_dir
+        if any(f.suffix.lower() in (".cue", ".gdi") for f in files) \
+                and target_dir.name not in (path.stem, safe(path.stem)):
+            out_dir = unique_dir(target_dir / safe(path.stem))
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for f in files:
+            dst = unique_file(out_dir / f.name)
+            shutil.move(str(f), str(dst))
+            log.append({"op": "copy", "src": str(path), "dst": str(dst)})
+        return len(files)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def sd2snes_sidecars(src: Path) -> list:
+    """Saves, MSU-1 data/audio, cheats and patches that sit next to an SD2SNES ROM."""
+    out = []
+    pcm = re.compile(re.escape(src.stem) + r"-\d+\.pcm", re.I)
+    try:
+        for f in src.parent.iterdir():
+            if not f.is_file() or f == src:
+                continue
+            if (f.stem == src.stem and f.suffix.lower() in SD2SNES_SIDECARS) or pcm.fullmatch(f.name):
+                out.append(f)
+    except OSError:
+        pass
+    return out
+
+
+def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_saves, q,
+                    protect_top=False, saves_dirs=False, extract=False, delete_archive=False,
+                    cancel=None):
+    log, errors, skipped, total, stopped = [], [], 0, len(plan), False
+    for i, (rom, rel) in enumerate(plan, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True  # finish cleanly: everything done so far stays undoable
+            break
+        try:
+            target_dir = dest_root / rel
+            if extract and rom.path.suffix.lower() in ARCHIVE_EXT:
+                extract_rom(rom.path, target_dir, dest_root, log)
+                if delete_archive and mode == "move":
+                    rom.path.unlink()
+                    if prune:
+                        prune_empty(rom.path.parent, prune_limit(rom.path, source_root, protect_top))
+                if i % 3 == 0 or i == total:
+                    q.put(("org_progress", i, total))
+                continue
+            if rom.companions:
+                same = target_dir.name in (rom.path.stem, safe(rom.path.stem))
+                folder = target_dir if same else target_dir / rom.path.stem
+                if rom.path.parent == folder:
+                    skipped += 1
+                    continue
+                folder = unique_dir(folder)
+                pairs = [(f, folder / f.name) for f in [rom.path] + rom.companions]
+            else:
+                dst = target_dir / rom.path.name
+                if dst == rom.path:
+                    skipped += 1
+                    continue
+                pairs = [(rom.path, unique_file(dst))]
+            for src, dst in pairs:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if mode == "move":
+                    shutil.move(str(src), str(dst))
+                else:
+                    shutil.copy2(src, dst)
+                log.append({"op": mode, "src": str(src), "dst": str(dst)})
+                if move_saves == "sd2snes" and not rom.companions:
+                    for f in sd2snes_sidecars(src):
+                        t = dst.parent / (dst.stem + f.name[len(src.stem):])
+                        if t.exists():
+                            continue
+                        if mode == "move":
+                            shutil.move(str(f), str(t))
+                        else:
+                            shutil.copy2(f, t)
+                        log.append({"op": mode, "src": str(f), "dst": str(t)})
+                elif mode == "move" and move_saves and not rom.companions:
+                    if move_saves == "sc64":
+                        migrate_saves_sc64(src, dst, log)
+                        if prune:
+                            try:
+                                (src.parent / "saves").rmdir()  # only if it is now empty
+                            except OSError:
+                                pass
+                    else:
+                        migrate_saves(src, dst, dest_root, log)
+                if saves_dirs and not rom.companions:
+                    (dst.parent / "saves").mkdir(exist_ok=True)
+                if mode == "move" and prune:
+                    prune_empty(src.parent, prune_limit(src, source_root, protect_top))
+        except Exception as e:  # keep going, report at the end
+            errors.append(f"{rom.path.name}: {e}")
+        if i % 3 == 0 or i == total:
+            q.put(("org_progress", i, total))
+    q.put(("org_done", log, errors, skipped, str(dest_root), mode, stopped))
+
+
+def undo_worker(data, q, cancel=None):
+    entries, errors = data.get("entries", []), []
+    dest_root = Path(data.get("dest_root", ""))
+    total, remaining = len(entries), None
+    for i, e in enumerate(reversed(entries), 1):
+        if cancel is not None and cancel.is_set():
+            remaining = entries[:total - (i - 1)]  # not undone yet, keep for another try
+            break
+        src, dst = Path(e["src"]), Path(e["dst"])
+        try:
+            if dst.exists():
+                if e["op"] == "move":
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst), str(src))
+                else:
+                    dst.unlink()
+                try:
+                    (dst.parent / "saves").rmdir()  # empty saves/ folder made by the organizer
+                except OSError:
+                    pass
+                prune_empty(dst.parent, dest_root)
+        except Exception as ex:
+            errors.append(f"{dst.name}: {ex}")
+        if i % 5 == 0 or i == total:
+            q.put(("org_progress", i, total))
+    q.put(("undo_done", errors, remaining))
+
+
+def load_config() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+# --------------------------------------------------------------------------
+# GUI
+# --------------------------------------------------------------------------
+BG, PANEL, ACCENT, ACCENT_DK = "#f3f4f9", "#ffffff", "#4f6bed", "#3d55c4"
+TEXT, MUTED, BORDER = "#1f2430", "#7a8194", "#dfe2ea"
+FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
+
+COLUMNS = {  # id: (heading, width, stretch, anchor)
+    "name": ("File", 300, True, "w"),
+    "system": ("System", 150, False, "w"),
+    "how": ("Identified by", 95, False, "w"),
+    "region": ("Region", 90, False, "w"),
+    "size": ("Size", 80, False, "e"),
+    "dest": ("Will go to", 260, True, "w"),
+    "status": ("Status", 230, False, "w"),
+}
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_NAME)
+        self.geometry("1220x760")
+        self.minsize(1000, 600)
+        self.cfg = load_config()
+        self.q = queue.Queue()
+        self.roms, self.by_uid = [], {}
+        self.busy = False
+        self.cancel = threading.Event()  # set by the Stop button
+        self.system_filter = None
+        self.sort_col, self.sort_rev = "name", False
+        self._search_job = None
+        self._last_mode = "move"
+        self._card_key, self._card_cache = None, None
+        self._setup_style()
+        self._build_ui()
+        self._on_profile_change(initial=True)
+        self._on_extract()
+        self._on_inplace(initial=True)
+        self._refresh_undo_button()
+        self.after(80, self._poll)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ---- styling ----------------------------------------------------------
+    def _setup_style(self):
+        self.configure(bg=BG)
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TFrame", background=PANEL)
+        s.configure("TLabel", background=BG, foreground=TEXT)
+        s.configure("Card.TLabel", background=PANEL)
+        s.configure("Title.TLabel", font=(FONT, 20, "bold"))
+        s.configure("Muted.TLabel", foreground=MUTED)
+        s.configure("CardMuted.TLabel", background=PANEL, foreground=MUTED)
+        s.configure("Section.TLabel", background=PANEL, font=(FONT, 10, "bold"))
+        for w in ("Checkbutton", "Radiobutton"):
+            s.configure(f"Card.T{w}", background=PANEL)
+            s.map(f"Card.T{w}", background=[("active", PANEL)])
+        s.configure("TEntry", padding=6, fieldbackground="white")
+        s.configure("TCombobox", padding=5, fieldbackground="white")
+        s.configure("TButton", padding=(14, 7), background="#e8eaf3",
+                    borderwidth=0, focusthickness=0)
+        s.map("TButton", background=[("active", "#d9dcec"), ("disabled", "#eef0f6")],
+              foreground=[("disabled", "#a5abbb")])
+        s.configure("Accent.TButton", background=ACCENT, foreground="white",
+                    padding=(20, 8), font=(FONT, 10, "bold"))
+        s.map("Accent.TButton", background=[("active", ACCENT_DK), ("disabled", "#b8c1f0")],
+              foreground=[("disabled", "white")])
+        s.configure("Treeview", background=PANEL, fieldbackground=PANEL,
+                    foreground=TEXT, rowheight=28, borderwidth=0)
+        s.map("Treeview", background=[("selected", "#dfe6ff")],
+              foreground=[("selected", TEXT)])
+        s.configure("Treeview.Heading", background="#eceef6", foreground=TEXT,
+                    relief="flat", padding=(8, 6), font=(FONT, 10, "bold"))
+        s.map("Treeview.Heading", background=[("active", "#e0e3ef")])
+        s.configure("Side.Treeview", rowheight=32)
+        s.configure("Horizontal.TProgressbar", troughcolor="#e4e7f0",
+                    background=ACCENT, borderwidth=0, thickness=8)
+        try:  # crisp text on Windows high-DPI screens
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+    # ---- layout -----------------------------------------------------------
+    def _build_ui(self):
+        outer = ttk.Frame(self, padding=18)
+        outer.pack(fill="both", expand=True)
+
+        head = ttk.Frame(outer)
+        head.pack(fill="x")
+        ttk.Label(head, text="ROM Organizer", style="Title.TLabel").pack(side="left")
+        ttk.Label(head, text="Scan  ->  review  ->  organize",
+                  style="Muted.TLabel").pack(side="left", padx=14, pady=(8, 0))
+
+        # folders card
+        card = ttk.Frame(outer, style="Card.TFrame", padding=14)
+        card.pack(fill="x", pady=(14, 10))
+        card.columnconfigure(1, weight=1)
+        self.src_var = tk.StringVar(value=self.cfg.get("source", ""))
+        self.dst_var = tk.StringVar(value=self.cfg.get("dest", ""))
+        self.recursive_var = tk.BooleanVar(value=self.cfg.get("recursive", True))
+        self.deep_var = tk.BooleanVar(value=self.cfg.get("deep", True))
+        self.inplace_var = tk.BooleanVar(value=self.cfg.get("inplace", False))
+        self.extract_var = tk.BooleanVar(value=self.cfg.get("extract", False))
+        self.delarch_var = tk.BooleanVar(value=self.cfg.get("delarch", False))
+        self.profile_var = tk.StringVar(value=self.cfg.get("profile", PROFILE_POCKET))
+        if self.profile_var.get() not in PROFILES:
+            self.profile_var.set(PROFILE_POCKET)
+        self.note_var = tk.StringVar()
+        self.dst_label_var = tk.StringVar()
+
+        ttk.Label(card, text="Device", style="Card.TLabel").grid(
+            row=0, column=0, sticky="w", padx=(0, 14))
+        dev = ttk.Frame(card, style="Card.TFrame")
+        dev.grid(row=0, column=1, columnspan=3, sticky="ew")
+        self.profile_combo = ttk.Combobox(dev, textvariable=self.profile_var, values=PROFILES,
+                                          state="readonly", width=30)
+        self.profile_combo.pack(side="left")
+        self.profile_combo.bind("<<ComboboxSelected>>", lambda e: self._on_profile_change())
+        ttk.Label(dev, textvariable=self.note_var, style="CardMuted.TLabel").pack(side="left", padx=12)
+
+        ttk.Label(card, text="ROMs folder", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 14), pady=(10, 0))
+        ttk.Entry(card, textvariable=self.src_var).grid(row=1, column=1, sticky="ew", pady=(10, 0))
+        ttk.Button(card, text="Browse...", command=lambda: self._browse(self.src_var)
+                   ).grid(row=1, column=2, padx=8, pady=(10, 0))
+        ttk.Checkbutton(card, text="Include subfolders", variable=self.recursive_var,
+                        style="Card.TCheckbutton").grid(row=1, column=3, padx=8, pady=(10, 0))
+        ttk.Label(card, textvariable=self.dst_label_var, style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", padx=(0, 14), pady=(10, 0))
+        self.dst_entry = ttk.Entry(card, textvariable=self.dst_var)
+        self.dst_entry.grid(row=2, column=1, sticky="ew", pady=(10, 0))
+        self.dst_browse = ttk.Button(card, text="Browse...", command=self._browse_dest)
+        self.dst_browse.grid(row=2, column=2, padx=8, pady=(10, 0))
+        ttk.Checkbutton(card, text="Identify by file contents", variable=self.deep_var,
+                        style="Card.TCheckbutton").grid(row=2, column=3, padx=8, pady=(10, 0))
+        self.scan_btn = ttk.Button(card, text="Scan", style="Accent.TButton", command=self.scan)
+        self.scan_btn.grid(row=0, column=4, rowspan=4, sticky="ns", padx=(12, 0))
+        extra = ttk.Frame(card, style="Card.TFrame")
+        extra.grid(row=3, column=1, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(extra, text="Organize this folder in place (existing library)",
+                        variable=self.inplace_var, command=self._on_inplace,
+                        style="Card.TCheckbutton").pack(side="left")
+        ttk.Checkbutton(extra, text="Extract archives (.zip .7z .rar)",
+                        variable=self.extract_var, command=self._on_extract,
+                        style="Card.TCheckbutton").pack(side="left", padx=(20, 0))
+        self.delarch_check = ttk.Checkbutton(extra, text="Delete archive after extracting",
+                                             variable=self.delarch_var,
+                                             style="Card.TCheckbutton")
+        self.delarch_check.pack(side="left", padx=(12, 0))
+        self.src_var.trace_add("write", lambda *a: self.inplace_var.get() and self._schedule_refresh())
+        self.dst_var.trace_add("write", lambda *a: self._schedule_refresh())
+
+        # main area
+        paned = ttk.PanedWindow(outer, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        side = ttk.Frame(paned, style="Card.TFrame", padding=(10, 10, 4, 10))
+        ttk.Label(side, text="Systems", style="Section.TLabel").pack(anchor="w", padx=6, pady=(0, 6))
+        self.side = ttk.Treeview(side, show="tree", selectmode="browse", style="Side.Treeview")
+        self.side.pack(fill="both", expand=True)
+        self.side.bind("<<TreeviewSelect>>", self._on_side_select)
+        paned.add(side, weight=0)
+
+        main = ttk.Frame(paned, style="Card.TFrame", padding=10)
+        paned.add(main, weight=1)
+        bar = ttk.Frame(main, style="Card.TFrame")
+        bar.pack(fill="x", pady=(0, 8))
+        ttk.Label(bar, text="Search", style="Card.TLabel").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self._schedule_refresh())
+        ttk.Entry(bar, textvariable=self.search_var, width=30).pack(side="left", padx=8)
+        ttk.Button(bar, text="Assign system...", command=self.assign_system).pack(side="left")
+        self.count_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
+
+        wrap = ttk.Frame(main, style="Card.TFrame")
+        wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(wrap, columns=list(COLUMNS), show="headings", selectmode="extended")
+        for cid, (title, width, stretch, anchor) in COLUMNS.items():
+            self.tree.heading(cid, text=title, command=lambda c=cid: self.sort_by(c))
+            self.tree.column(cid, width=width, stretch=stretch, anchor=anchor, minwidth=60)
+        vs = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        hs = ttk.Scrollbar(wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vs.grid(row=0, column=1, sticky="ns")
+        hs.grid(row=1, column=0, sticky="ew")
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+        self.tree.tag_configure("odd", background="#f8f9fc")
+        self.tree.tag_configure("dup", foreground="#b45309")
+        self.tree.tag_configure("unknown", foreground="#b91c1c")
+        self.tree.tag_configure("done", foreground="#15803d")
+        self.detail_var = tk.StringVar()
+        ttk.Label(main, textvariable=self.detail_var, style="CardMuted.TLabel").pack(
+            fill="x", pady=(8, 0))
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        self.menu = tk.Menu(self, tearoff=0)
+        self.menu.add_command(label="Assign system...", command=self.assign_system)
+        self.menu.add_command(label="Show in folder", command=self.show_in_folder)
+        self.menu.add_separator()
+        self.menu.add_command(label="Remove from list", command=self.remove_selected)
+        for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            self.tree.bind(ev, self._on_right_click)
+        self.tree.bind("<Delete>", lambda e: self.remove_selected())
+        self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
+
+        # options + actions
+        bottom = ttk.Frame(outer, style="Card.TFrame", padding=14)
+        bottom.pack(fill="x", pady=(10, 0))
+        opts = ttk.Frame(bottom, style="Card.TFrame")
+        opts.pack(fill="x")
+        self.mode_var = tk.StringVar(value=self.cfg.get("mode", "move"))
+        self.structure_var = tk.StringVar(value=self.cfg.get("structure", STRUCT_SYSTEM))
+        self.dup_var = tk.StringVar(value=self.cfg.get("dups", DUP_KEEP))
+        self.prune_var = tk.BooleanVar(value=self.cfg.get("prune", False))
+        self.saves_var = tk.BooleanVar(value=self.cfg.get("saves", True))
+        self.pergame_var = tk.BooleanVar(value=self.cfg.get("pergame", False))
+        self.maker_var = tk.BooleanVar(value=self.cfg.get("maker", True))
+        self.savedirs_var = tk.BooleanVar(value=self.cfg.get("savedirs", False))
+        if self.dup_var.get() not in DUP_OPTIONS:
+            self.dup_var.set(DUP_KEEP)
+        ttk.Label(opts, text="Action", style="Card.TLabel").pack(side="left")
+        self.rb_move = ttk.Radiobutton(opts, text="Move", value="move", variable=self.mode_var,
+                                       style="Card.TRadiobutton")
+        self.rb_move.pack(side="left", padx=(8, 2))
+        self.rb_copy = ttk.Radiobutton(opts, text="Copy", value="copy", variable=self.mode_var,
+                                       style="Card.TRadiobutton")
+        self.rb_copy.pack(side="left", padx=2)
+        self.folders_label = ttk.Label(opts, text="Subfolders", style="Card.TLabel")
+        self.folders_label.pack(side="left", padx=(24, 8))
+        self.structure_combo = ttk.Combobox(opts, textvariable=self.structure_var,
+                                            values=DEVICE_SUBS, state="readonly", width=40)
+        self.structure_combo.pack(side="left")
+        ttk.Label(opts, text="Duplicates", style="Card.TLabel").pack(side="left", padx=(24, 8))
+        ttk.Combobox(opts, textvariable=self.dup_var, values=DUP_OPTIONS,
+                     state="readonly", width=20).pack(side="left")
+        ttk.Checkbutton(opts, text="Remove empty folders", variable=self.prune_var,
+                        style="Card.TCheckbutton").pack(side="left", padx=(24, 0))
+        self.maker_check = ttk.Checkbutton(opts, text="Group by manufacturer (Nintendo / SNES)",
+                                           variable=self.maker_var, style="Card.TCheckbutton")
+        self.maker_check.pack(side="left", padx=(16, 0))
+        self.maker_var.trace_add("write", lambda *a: self._schedule_refresh())
+        self.saves_check = ttk.Checkbutton(opts, text="Keep saves with moved ROMs",
+                                           variable=self.saves_var, style="Card.TCheckbutton")
+        self.saves_check.pack(side="left", padx=(16, 0))
+        self.structure_var.trace_add("write", lambda *a: self._schedule_refresh())
+        self.dup_var.trace_add("write", lambda *a: self._schedule_refresh())
+        self.pergame_var.trace_add("write", lambda *a: self._schedule_refresh())
+        # SummerCart64-only options (shown when that device is selected)
+        self.sc64_row = ttk.Frame(bottom, style="Card.TFrame")
+        ttk.Checkbutton(self.sc64_row, text="One folder per game", variable=self.pergame_var,
+                        style="Card.TCheckbutton").pack(side="left")
+        ttk.Checkbutton(self.sc64_row, text="Create a saves folder next to each ROM",
+                        variable=self.savedirs_var, style="Card.TCheckbutton"
+                        ).pack(side="left", padx=(16, 0))
+        ttk.Label(self.sc64_row, text="Matches the stock SC64 card; the menu keeps saves in "
+                  "a 'saves' folder beside each ROM.", style="CardMuted.TLabel"
+                  ).pack(side="left", padx=(16, 0))
+
+        self.progress = ttk.Progressbar(bottom, mode="determinate")
+        self.progress.pack(fill="x", pady=(12, 8))
+        foot = ttk.Frame(bottom, style="Card.TFrame")
+        foot.pack(fill="x")
+        self.status_var = tk.StringVar(value="Pick your ROMs folder and press Scan.")
+        ttk.Label(foot, textvariable=self.status_var, style="CardMuted.TLabel").pack(side="left")
+        self.org_btn = ttk.Button(foot, text="Organize", style="Accent.TButton", command=self.organize)
+        self.org_btn.pack(side="right")
+        self.stop_btn = ttk.Button(foot, text="Stop", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="right", padx=(0, 8))
+        self.undo_btn = ttk.Button(foot, text="Undo last", command=self.undo)
+        self.undo_btn.pack(side="right", padx=8)
+        ttk.Button(foot, text="Export CSV", command=self.export_csv).pack(side="right")
+        self.dup_btn = ttk.Button(foot, text="Find duplicates", command=self.start_dup_scan)
+        self.dup_btn.pack(side="right", padx=8)
+        ttk.Button(foot, text="Check SD card", command=self.check_card).pack(side="right")
+
+    # ---- small helpers ----------------------------------------------------
+    def _browse(self, var):
+        d = filedialog.askdirectory(initialdir=var.get() or str(Path.home()))
+        if d:
+            var.set(d)
+
+    def _dest_path(self):
+        t = (self.src_var if self.inplace_var.get() else self.dst_var).get().strip()
+        return Path(t).expanduser() if t else None
+
+    def _schedule_refresh(self):
+        if self._search_job:
+            self.after_cancel(self._search_job)
+        self._search_job = self.after(200, self.refresh)
+
+    def stop(self):
+        if self.busy:
+            self.cancel.set()
+            self.stop_btn.config(state="disabled")
+            self.status_var.set("Stopping... finishing the current file")
+
+    def _set_busy(self, busy, text="", indeterminate=False):
+        self.busy = busy
+        if busy:
+            self.cancel.clear()
+        self.stop_btn.config(state="normal" if busy else "disabled")
+        state = "disabled" if busy else "normal"
+        for b in (self.scan_btn, self.org_btn, self.dup_btn):
+            b.config(state=state)
+        self.progress.stop()
+        self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",
+                             value=0)
+        if busy and indeterminate:
+            self.progress.start(12)
+        if text:
+            self.status_var.set(text)
+        self._refresh_undo_button()
+
+    def _refresh_undo_button(self):
+        ok = UNDO_FILE.exists() and not self.busy
+        self.undo_btn.config(state="normal" if ok else "disabled")
+
+    def _set_progress(self, done, total, label):
+        self.progress.config(mode="determinate", maximum=max(total, 1), value=done)
+        self.status_var.set(f"{label} {done:,} / {total:,}")
+
+    # ---- device profile ---------------------------------------------------
+    def _on_profile_change(self, initial=False):
+        prof = self.profile_var.get()
+        device = prof != PROFILE_GENERIC
+        values = DEVICE_SUBS if device else STRUCTURES
+        self.structure_combo.config(values=values)
+        if self.structure_var.get() not in values:
+            self.structure_var.set(SUB_AUTO if device else STRUCT_SYSTEM)
+        self.folders_label.config(text="Subfolders" if device else "Folders")
+        self._update_dst_label()
+        self.note_var.set(DEVICE_NOTES[prof])
+        self.saves_check.config(
+            state="normal" if prof in (PROFILE_POCKET, PROFILE_SC64) else "disabled")
+        self.maker_check.config(state="normal" if prof == PROFILE_GENERIC else "disabled")
+        if prof == PROFILE_SC64:
+            self.sc64_row.pack(fill="x", pady=(8, 0), before=self.progress)
+        else:
+            self.sc64_row.pack_forget()
+        self._card_key = None
+        if not initial:
+            self.refresh()
+
+    def _update_dst_label(self):
+        if self.inplace_var.get():
+            self.dst_label_var.set("Same folder")
+        else:
+            self.dst_label_var.set("SD card" if self.profile_var.get() != PROFILE_GENERIC
+                                   else "Library folder")
+
+    def _on_inplace(self, initial=False):
+        on = self.inplace_var.get()
+        state = "disabled" if on else "normal"
+        self.dst_entry.config(state=state)
+        self.dst_browse.config(state=state)
+        if on:
+            self.mode_var.set("move")  # organizing in place only makes sense as a move
+        for rb in (self.rb_move, self.rb_copy):
+            rb.config(state=state)
+        self._update_dst_label()
+        self._card_key = None
+        if not initial:
+            self.refresh()
+
+    def _on_extract(self):
+        self.delarch_check.config(state="normal" if self.extract_var.get() else "disabled")
+        self._card_key = None
+        if hasattr(self, "tree"):
+            self._schedule_refresh()
+
+    def _browse_dest(self):
+        self._browse(self.dst_var)
+        if self.dst_var.get().strip() and not self.src_var.get().strip():
+            self.src_var.set(self.dst_var.get())
+
+    def _card_info(self):
+        dest = self._dest_path()
+        key = (str(dest) if dest else "", self.profile_var.get())
+        if key != self._card_key:
+            self._card_key = key
+            self._card_cache = read_card(dest) if key[1] != PROFILE_GENERIC else None
+        return self._card_cache
+
+    def _make_planner(self):
+        return Planner(self.profile_var.get(), self.structure_var.get(), self.dup_var.get(),
+                       self._card_info(), self.roms, game_folders=self.pergame_var.get(),
+                       extract=self.extract_var.get(), by_maker=self.maker_var.get())
+
+    def check_card(self):
+        prof = self.profile_var.get()
+        if prof == PROFILE_GENERIC:
+            messagebox.showinfo(APP_NAME, DEVICE_NOTES[prof])
+            return
+        dest = self._dest_path()
+        if not dest or not dest.is_dir():
+            messagebox.showinfo(APP_NAME, "Choose your SD card folder first.")
+            return
+        self._card_key = None
+        planner = self._make_planner()
+        card = planner.card
+        if prof != PROFILE_POCKET:
+            self._check_jailbreak_card(prof, dest, planner)
+            return
+        lines = []
+        if not card["is_card"]:
+            lines.append("This doesn't look like a Pocket SD card (no Assets or Cores folder).")
+        elif not card["cores"]:
+            lines.append("No openFPGA cores found in /Cores yet.")
+        else:
+            lines.append(f"{len(card['cores'])} core(s) installed:")
+            lines.append("  " + ", ".join(card["cores"][:12]) + (" ..." if len(card["cores"]) > 12 else ""))
+        used = Counter()
+        for r in self.roms:
+            pid = planner.platform_id(r.system)
+            if pid:
+                used[pid] += 1
+        if used:
+            missing_core = [p for p in sorted(used) if card["platforms"] and p not in card["platforms"]]
+            if missing_core:
+                lines.append("\nYour ROMs need cores for: " + ", ".join(missing_core))
+            missing_bios = [f"Assets/{p}/common/{f}" for p in sorted(used)
+                            for f in PLATFORM_BIOS.get(p, []) if not (dest / "Assets" / p / "common" / f).exists()]
+            if missing_bios:
+                lines.append("\nMissing BIOS files:\n  " + "\n  ".join(missing_bios))
+            if not missing_core and not missing_bios and card["is_card"]:
+                lines.append("\nEverything your scanned ROMs need appears to be in place.")
+            big = [p for p, n in sorted(used.items()) if n > SPLIT_LIMIT]
+            if big:
+                lines.append(f"\nLarge libraries (over {SPLIT_LIMIT:,}): {', '.join(big)} "
+                             "- A-Z subfolders keep the Pocket's browser fast.")
+        else:
+            lines.append("\nScan a ROM folder to check BIOS files and cores for your games.")
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
+    def _check_sc64_card(self, dest, planner):
+        card = planner.card
+        lines = []
+        if "sc64menu.n64" in [f.lower() for f in card["root_files"]]:
+            lines.append("sc64menu.n64 found in the card root.")
+        else:
+            lines.append("sc64menu.n64 is not in the card root - download it from the "
+                         "N64FlashcartMenu releases and copy it there.")
+        if not card["has_menu"]:
+            lines.append("No /menu folder yet (emulators, boxart and the 64DD IPL live there).")
+        used = Counter(r.system for r in self.roms if planner.platform_id(r.system))
+        if used:
+            lines.append("")
+            for system, n in sorted(used.items()):
+                pid = planner.platform_id(system)
+                lines.append(f"{system}: {n:,} ROM(s) -> /{pid}")
+        need = {}
+        for system in used:
+            emu = SC64_EMULATORS.get(system)
+            if emu:
+                need.setdefault(emu, []).append(system)
+        if need and card["has_menu"]:
+            if card["emulators_ini"]:
+                lines.append("\nmenu/emulators.ini is present - custom emulator names aren't checked.")
+            else:
+                lines.append("")
+                for emu, systems in sorted(need.items()):
+                    found = emu.lower() in card["emulators"]
+                    lines.append(f"{emu} ({', '.join(sorted(systems))}): "
+                                 + ("found" if found else "MISSING from menu/emulators"))
+        if "Nintendo 64DD" in used and card["has_menu"]:
+            lines.append("\n64DD IPL: " + (f"{len(card['ipl'])} file(s) in menu/64ddipl"
+                                           if card["ipl"] else "none in menu/64ddipl - 64DD games need one"))
+        skipped = Counter(r.system for r in self.roms
+                          if r.system != "Unknown" and not planner.platform_id(r.system))
+        if skipped:
+            lines.append("\nNot usable on the SC64 (will be skipped): "
+                         + ", ".join(f"{k} ({v})" for k, v in sorted(skipped.items())[:6]))
+        lines.append("\nThe card must be formatted FAT32 or exFAT.")
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
+    def _check_duo_card(self, dest, planner):
+        card = planner.card
+        lines = []
+        if card["duo_ready"]:
+            lines.append("Assets/pce/common found.")
+        else:
+            lines.append("No Assets/pce/common yet - extract the Duo jailbreak release to the "
+                         "card root first (games go in Assets/pce/common).")
+        lines.append("System Card BIOS in Assets/pce/common/BIOS: "
+                     + (", ".join(card["duo_bios"]) if card["duo_bios"]
+                        else "none (optional - the Duo has its own)"))
+        hu = sum(1 for r in self.roms if r.system == "TurboGrafx-16")
+        cd = [r for r in self.roms if r.system == "TurboGrafx-CD"]
+        lines.append(f"\nHuCard ROMs: {hu:,}   CD games: {len(cd):,}")
+        bad = [r for r in cd if r.path.suffix.lower() != ".cue"]
+        if bad:
+            lines.append(f"{len(bad):,} CD image(s) aren't .cue/.bin sets (.chd/.iso) - the Duo "
+                         "jailbreak documents .cue + .bin only.")
+        lines.append("\nEach CD game is placed in its own subfolder; a lone .pce next to a "
+                     "game's .cue (its BIOS override) moves with it.")
+        skipped = Counter(r.system for r in self.roms
+                          if r.system != "Unknown" and not planner.platform_id(r.system))
+        if skipped:
+            lines.append("\nNot usable on the Duo (will be skipped): "
+                         + ", ".join(f"{k} ({v})" for k, v in sorted(skipped.items())[:6]))
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
+    def _check_sd2snes_card(self, dest, planner):
+        card = planner.card
+        files = card["sd2snes"]
+        lines = []
+        if files is None:
+            lines.append("No /sd2snes folder - extract the FXPAK Pro / SD2SNES firmware there first.")
+        else:
+            lines.append("/sd2snes folder found"
+                         + ("" if "m3nu.bin" in files else " - but m3nu.bin (the menu) is missing")
+                         + ".")
+        used = [r for r in self.roms if r.system == "Super Nintendo"]
+        if used:
+            pid = planner.platform_id("Super Nintendo")
+            state = "found" if pid in card["dirs"] else "will be created"
+            lines.append(f"\n{len(used):,} SNES ROM(s) -> /{pid} ({state})")
+            if any(r.path.suffix.lower() == ".bs" for r in used) and files is not None \
+                    and "bsxbios.bin" not in files:
+                lines.append("Satellaview (.bs) games need sd2snes/bsxbios.bin.")
+        skipped = Counter(r.system for r in self.roms
+                          if r.system != "Unknown" and not planner.platform_id(r.system))
+        if skipped:
+            lines.append("\nNot used by this cart (will be skipped): "
+                         + ", ".join(f"{k} ({v})" for k, v in sorted(skipped.items())[:6]))
+        lines.append("\nSaves (.srm), MSU-1 files (.msu / -N.pcm), cheats and patches beside a ROM "
+                     "move with it. Anything kept inside /sd2snes is left alone.")
+        lines.append("\nThe card must be formatted FAT32.")
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
+    def _check_jailbreak_card(self, prof, dest, planner):
+        if prof == PROFILE_DUO:
+            self._check_duo_card(dest, planner)
+            return
+        if prof == PROFILE_SD2SNES:
+            self._check_sd2snes_card(dest, planner)
+            return
+        if prof == PROFILE_SC64:
+            self._check_sc64_card(dest, planner)
+            return
+        card = planner.card
+        lines = []
+        if not card["dirs"]:
+            lines.append("The card is empty - extract the jailbreak firmware ZIP to its root "
+                         "first so the system folders exist.")
+        else:
+            lines.append("Folders on the card: " + ", ".join(card["dirs"][:14])
+                         + (" ..." if len(card["dirs"]) > 14 else ""))
+        used = Counter(r.system for r in self.roms if planner.platform_id(r.system))
+        if used:
+            lines.append("")
+            for system, n in sorted(used.items()):
+                pid = planner.platform_id(system)
+                state = "found" if pid in card["dirs"] else "will be created"
+                lines.append(f"{system}: {n:,} ROM(s) -> /{pid} ({state})")
+        if planner.chunk_label:
+            lines.append(f"\nFolders are capped at about {planner.limit} files, so big sets "
+                         "are split into ranges.")
+        if prof == PROFILE_NTMINI:
+            bios_dir = next((d for d in card["dirs"] if d.lower() == "bios"), None)
+            missing = [f"{fn}  ({system})" for system in sorted(used)
+                       for fn in NTMINI_BIOS.get(system, [])
+                       if not bios_dir or not (dest / bios_dir / fn).exists()]
+            if missing:
+                lines.append("\nMissing BIOS files in /BIOS:\n  " + "\n  ".join(missing))
+            elif used:
+                lines.append("\nRequired BIOS files look present.")
+        if prof == PROFILE_MEGASG and "ColecoVision" in used:
+            lines.append("\nColecoVision needs a BIOS in the card's /BIOS folder.")
+        lines.append("\nThe card must be formatted FAT32.")
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
+    # ---- table ------------------------------------------------------------
+    def refresh(self):
+        self._search_job = None
+        planner = self._make_planner()
+        dest_root = self._dest_path()
+        query = self.search_var.get().strip().lower()
+        rows = [r for r in self.roms
+                if self._in_filter(r.system)
+                and (not query or query in r.path.name.lower())]
+
+        info = {}
+        for r in rows:
+            rel = planner.rel_dir(r)
+            if rel is None:
+                dest_text = "(skipped)"
+            else:
+                full = rel / r.path.stem / r.path.name if r.companions else rel / r.path.name
+                dest_text = full.as_posix()
+            status, tag = "", ""
+            if rel is None:
+                status = planner.skip_text(r)
+                tag = "dup" if r.dup_of else "unknown"
+            elif r.dup_of:
+                status, tag = "Duplicate of " + Path(r.dup_of).name, "dup"
+            elif r.system == "Unknown":
+                status, tag = "Needs a system", "unknown"
+            else:
+                warn = planner.warning(r)
+                if warn:
+                    status, tag = warn, "unknown"
+                elif dest_root:
+                    target = dest_root / rel / (r.path.stem if r.companions else "")
+                    if r.path.parent == target:
+                        status, tag = "Organized", "done"
+            info[r.uid] = (dest_text, status, tag)
+
+        keys = {
+            "name": lambda r: r.path.name.lower(),
+            "system": lambda r: (r.system.lower(), r.path.name.lower()),
+            "how": lambda r: r.how,
+            "region": lambda r: r.region,
+            "size": lambda r: r.size,
+            "dest": lambda r: info[r.uid][0].lower(),
+            "status": lambda r: info[r.uid][1].lower(),
+        }
+        rows.sort(key=keys[self.sort_col], reverse=self.sort_rev)
+
+        selected = set(self.tree.selection())
+        self.tree.delete(*self.tree.get_children())
+        for n, r in enumerate(rows):
+            dest_text, status, tag = info[r.uid]
+            tags = ("odd",) if n % 2 else ()
+            if tag:
+                tags += (tag,)
+            self.tree.insert("", "end", iid=str(r.uid), tags=tags,
+                             values=(r.path.name, r.system, r.how or "-", r.region,
+                                     human(r.size), dest_text, status))
+        keep = [i for i in selected if self.tree.exists(i)]
+        if keep:
+            self.tree.selection_set(keep)
+
+        for cid, (title, *_rest) in COLUMNS.items():
+            arrow = (" v" if self.sort_rev else " ^") if cid == self.sort_col else ""
+            self.tree.heading(cid, text=title + arrow)
+        total = sum(r.size for r in rows)
+        self.count_var.set(f"{len(rows):,} shown  -  {human(total)}" if self.roms else "")
+
+    def sort_by(self, col):
+        self.sort_rev = (not self.sort_rev) if col == self.sort_col else False
+        self.sort_col = col
+        self.refresh()
+
+    def _in_filter(self, system):
+        f = self.system_filter
+        return not f or (maker_of(system) == f[1:] if f.startswith("@") else system == f)
+
+    def _update_sidebar(self):
+        counts = Counter(r.system for r in self.roms)
+        makers = defaultdict(list)
+        for name in counts:
+            makers[maker_of(name)].append(name)
+        f = self.system_filter
+        if f and not (f[1:] in makers if f.startswith("@") else f in counts):
+            self.system_filter = f = None
+        self.side.delete(*self.side.get_children())
+        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({len(self.roms):,})")
+        for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
+            total = sum(counts[n] for n in makers[mk])
+            label = "Unknown" if mk == "_Unknown" else mk
+            self.side.insert("", "end", iid="mk:" + mk, text=f"{label}   ({total:,})", open=True)
+            for name in sorted(makers[mk], key=str.lower):
+                self.side.insert("mk:" + mk, "end", iid="sys:" + name,
+                                 text=f"{name}   ({counts[name]:,})")
+        if not f:
+            self.side.selection_set("__all__")
+        else:
+            self.side.selection_set("mk:" + f[1:] if f.startswith("@") else "sys:" + f)
+
+    def _on_side_select(self, _e=None):
+        sel = self.side.selection()
+        if not sel:
+            return
+        iid = sel[0]
+        new = (None if iid == "__all__" else "@" + iid[3:] if iid.startswith("mk:") else iid[4:])
+        if new != self.system_filter:
+            self.system_filter = new
+            self.refresh()
+
+    def _on_right_click(self, e):
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return
+        if iid not in self.tree.selection():
+            self.tree.selection_set(iid)
+        try:
+            self.menu.tk_popup(e.x_root, e.y_root)
+        finally:
+            self.menu.grab_release()
+
+    def _selected_roms(self):
+        return [self.by_uid[int(i)] for i in self.tree.selection() if int(i) in self.by_uid]
+
+    def _on_select(self, _e=None):
+        sel = self._selected_roms()
+        if len(sel) == 1:
+            r = sel[0]
+            text = f"{r.system} - identified by {(r.how or 'nothing').lower()}"
+            self.detail_var.set(text + (f": {r.note}" if r.note else ""))
+        else:
+            self.detail_var.set(f"{len(sel)} ROMs selected" if sel else "")
+
+    # ---- actions: list editing -------------------------------------------
+    def assign_system(self):
+        sel = self._selected_roms()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select one or more ROMs first.")
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Assign system")
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack()
+        ttk.Label(frm, text=f"Set the system for {len(sel)} ROM(s):").pack(anchor="w")
+        combo = ttk.Combobox(frm, values=ALL_SYSTEMS, width=36)
+        combo.pack(pady=10)
+        combo.focus_set()
+        result = {}
+
+        def ok(_e=None):
+            v = combo.get().strip()
+            if v:
+                result["v"] = v
+                dlg.destroy()
+
+        row = ttk.Frame(frm)
+        row.pack(anchor="e")
+        ttk.Button(row, text="Cancel", command=dlg.destroy).pack(side="left", padx=6)
+        ttk.Button(row, text="Apply", style="Accent.TButton", command=ok).pack(side="left")
+        dlg.bind("<Return>", ok)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.wait_visibility()
+        dlg.grab_set()
+        self.wait_window(dlg)
+        if "v" in result:
+            for r in sel:
+                r.system, r.how, r.note = result["v"], "Manual", "set by you"
+            self._update_sidebar()
+            self.refresh()
+
+    def remove_selected(self):
+        sel = {r.uid for r in self._selected_roms()}
+        if not sel:
+            return
+        self.roms = [r for r in self.roms if r.uid not in sel]
+        for u in sel:
+            self.by_uid.pop(u, None)
+        self._update_sidebar()
+        self.refresh()
+
+    def show_in_folder(self):
+        sel = self._selected_roms()
+        if not sel:
+            return
+        folder = sel[0].path.parent
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(folder)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(folder)])
+            else:
+                subprocess.Popen(["xdg-open", str(folder)])
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Couldn't open the folder:\n{e}")
+
+    # ---- actions: scan ----------------------------------------------------
+    def scan(self):
+        if self.busy:
+            return
+        text = self.src_var.get().strip()
+        root = Path(text).expanduser() if text else None
+        if not root or not root.is_dir():
+            messagebox.showwarning(APP_NAME, "Please choose a valid ROMs folder first.")
+            return
+        self._save_config()
+        self._set_busy(True, "Scanning...", indeterminate=True)
+        recursive, deep = self.recursive_var.get(), self.deep_var.get()
+
+        def work():
+            try:
+                roms = scan_folder(root, recursive,
+                                   lambda n: self.q.put(("scan_progress", n)), deep,
+                                   lambda i, t: self.q.put(("scan_stage", i, t)), self.cancel)
+                self.q.put(("scan_done", roms, None))
+            except Cancelled:
+                self.q.put(("scan_stopped",))
+            except Exception as e:
+                self.q.put(("scan_done", [], str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_dup_scan(self):
+        if self.busy or not self.roms:
+            if not self.roms:
+                messagebox.showinfo(APP_NAME, "Scan a folder first.")
+            return
+        self._set_busy(True, "Looking for duplicates...")
+
+        def work():
+            ok = find_duplicates(self.roms, lambda d, t: self.q.put(("dup_progress", d, t)),
+                                 self.cancel)
+            self.q.put(("dup_done",) if ok else ("dup_stopped",))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- actions: organize / undo ----------------------------------------
+    def organize(self):
+        if self.busy:
+            return
+        dest = self._dest_path()
+        if not self.roms:
+            messagebox.showinfo(APP_NAME, "Scan a folder first.")
+            return
+        if not dest:
+            messagebox.showwarning(APP_NAME, "Please choose a library folder (where sorted ROMs will go).")
+            return
+        src_text = self.src_var.get().strip()
+        source_root = Path(src_text).expanduser() if src_text else dest
+
+        selected = self._selected_roms()
+        visible = [self.by_uid[int(i)] for i in self.tree.get_children()]
+        targets, scope = (selected, "selected") if selected else (visible, "listed")
+        planner = self._make_planner()
+        prof = self.profile_var.get()
+        plan, skipped = [], 0
+        for r in targets:
+            rel = planner.rel_dir(r)
+            if rel is None:
+                skipped += 1
+            else:
+                plan.append((r, rel))
+        if not plan:
+            messagebox.showinfo(APP_NAME, "Nothing to organize for this device and these options.")
+            return
+        if prof != PROFILE_GENERIC and not dest.is_dir():
+            messagebox.showwarning(APP_NAME, "The SD card folder wasn't found. Is the card inserted?")
+            return
+
+        mode = self.mode_var.get()
+        msg = f"{mode.capitalize()} {len(plan):,} {scope} ROM(s) into:\n{dest}\n"
+        unknown = sum(1 for r, _ in plan if r.system == "Unknown")
+        if unknown:
+            msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
+        if skipped:
+            msg += f"\n{skipped} will be skipped (duplicates, unknown or unsupported)."
+        if prof != PROFILE_GENERIC:
+            warned = sum(1 for r, _ in plan if planner.warning(r))
+            if warned:
+                msg += f"\n{warned} have a warning (see the Status column) and may not load."
+        if prof == PROFILE_POCKET and not planner.card["is_card"]:
+            msg += "\n\nNote: no Assets/ or Cores/ folder was found there - is that the root of the Pocket's SD card?"
+        if prof == PROFILE_SC64 and mode == "move" and self.saves_var.get() and \
+                (dest == source_root or dest in source_root.parents):
+            msg += "\n\nSaves in 'saves' folders next to the ROMs will be moved along with them."
+        if prof == PROFILE_DUO and not (dest / "Assets").is_dir():
+            msg += ("\n\nNote: no Assets folder found there - is that the root of the Duo's SD card? "
+                    "Assets/pce/common will be created.")
+        if prof == PROFILE_SD2SNES and mode == "move" and (dest == source_root or dest in source_root.parents):
+            msg += "\n\nSaves, MSU-1 files and cheats next to the ROMs will be moved along with them."
+        if prof in JB_LAYOUTS and prof not in (PROFILE_SC64, PROFILE_SD2SNES):
+            if planner.card.get("exists"):
+                missing = sorted({rel.parts[0] for _r, rel in plan
+                                  if rel.parts[0] not in planner.card["dirs"]
+                                  and rel.parts[0] != "_Duplicates"})
+                if missing:
+                    msg += ("\n\nFolders not on the card yet (they'll be created): "
+                            + ", ".join(missing) + ". If they should come from the jailbreak "
+                            "ZIP, extract it to the card first so the names match.")
+            if mode == "move" and (dest == source_root or dest in source_root.parents):
+                msg += ("\n\nBack up your saves first - I couldn't verify how this firmware "
+                        "keeps saves with moved ROMs.")
+        n_arch = sum(1 for r, _ in plan if r.path.suffix.lower() in ARCHIVE_EXT)
+        if self.extract_var.get() and n_arch:
+            msg += f"\n\n{n_arch:,} archive(s) will be extracted into their folders"
+            if self.delarch_var.get() and mode == "move":
+                msg += " and then DELETED (Undo removes the extracted files but can't bring the archives back)"
+            msg += "."
+        if self.inplace_var.get():
+            msg += "\n\nThe library is being reorganized in place."
+        msg += "\n\nYou can undo this afterwards. Continue?"
+        if not messagebox.askyesno(APP_NAME, msg):
+            return
+
+        self._save_config()
+        self._last_mode = mode
+        self._set_busy(True, "Organizing...")
+        threading.Thread(
+            target=organize_worker,
+            args=(plan, mode, dest, source_root, self.prune_var.get(),
+                  "sd2snes" if prof == PROFILE_SD2SNES else
+                  (("sc64" if prof == PROFILE_SC64 else prof == PROFILE_POCKET)
+                   if self.saves_var.get() else False),
+                  self.q, prof in JB_LAYOUTS,
+                  self.savedirs_var.get() and prof == PROFILE_SC64,
+                  self.extract_var.get(), self.extract_var.get() and self.delarch_var.get(),
+                  self.cancel),
+            daemon=True).start()
+
+    def undo(self):
+        if self.busy or not UNDO_FILE.exists():
+            return
+        try:
+            data = json.loads(UNDO_FILE.read_text())
+        except (OSError, ValueError):
+            messagebox.showerror(APP_NAME, "The undo history is unreadable.")
+            return
+        n = len(data.get("entries", []))
+        if not messagebox.askyesno(APP_NAME, f"Undo the last operation ({n:,} file(s))?"):
+            return
+        self._set_busy(True, "Undoing...")
+        threading.Thread(target=undo_worker, args=(data, self.q, self.cancel), daemon=True).start()
+
+    def export_csv(self):
+        if not self.roms:
+            messagebox.showinfo(APP_NAME, "Nothing to export yet.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="roms.csv",
+                                            filetypes=[("CSV", "*.csv")])
+        if not path:
+            return
+        try:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                w.writerow(["File", "Path", "System", "Identified by", "Note", "Region",
+                            "Size (bytes)", "Duplicate of"])
+                for r in sorted(self.roms, key=lambda r: (r.system, r.path.name.lower())):
+                    w.writerow([r.path.name, str(r.path), r.system, r.how, r.note, r.region,
+                                r.size, r.dup_of])
+            self.status_var.set(f"Exported {len(self.roms):,} rows to {path}")
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't write the file:\n{e}")
+
+    # ---- worker messages --------------------------------------------------
+    def _poll(self):
+        try:
+            while True:
+                self._handle(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        self.after(80, self._poll)
+
+    def _handle(self, msg):
+        kind = msg[0]
+        if kind == "scan_progress":
+            self.status_var.set(f"Scanning... {msg[1]:,} files seen")
+        elif kind == "scan_stage":
+            self.status_var.set(f"Identifying consoles... {msg[1]:,} / {msg[2]:,}")
+        elif kind == "scan_done":
+            _, roms, err = msg
+            if err:
+                self._set_busy(False, "Scan failed.")
+                messagebox.showerror(APP_NAME, f"Scan failed:\n{err}")
+                return
+            for i, r in enumerate(roms):
+                r.uid = i
+            self._card_key = None
+            self.roms, self.by_uid = roms, {r.uid: r for r in roms}
+            self._update_sidebar()
+            self.refresh()
+            systems = len({r.system for r in roms if r.system != "Unknown"})
+            from_files = sum(1 for r in roms if r.how in ("Header", "Archive"))
+            self._set_busy(False, f"Found {len(roms):,} ROMs across {systems} system(s) "
+                                  f"({human(sum(r.size for r in roms))}); "
+                                  f"{from_files:,} identified from file contents.")
+        elif kind == "scan_stopped":
+            self._set_busy(False, "Scan stopped - the list is unchanged.")
+        elif kind == "dup_stopped":
+            for r in self.roms:
+                r.dup_of = ""
+            self.refresh()
+            self._set_busy(False, "Duplicate check stopped.")
+        elif kind == "dup_progress":
+            self._set_progress(msg[1], msg[2], "Hashing")
+        elif kind == "dup_done":
+            n = sum(1 for r in self.roms if r.dup_of)
+            self.refresh()
+            self._set_busy(False, f"Found {n:,} exact duplicate(s)." if n else "No exact duplicates found.")
+        elif kind == "org_progress":
+            self._set_progress(msg[1], msg[2], "Working:")
+        elif kind == "org_done":
+            _, log, errors, skipped, dest_root, mode = msg[:6]
+            stopped = len(msg) > 6 and msg[6]
+            if log:
+                try:
+                    UNDO_FILE.write_text(json.dumps(
+                        {"dest_root": dest_root, "mode": mode, "entries": log}))
+                except OSError:
+                    pass
+            done_files = len(log)
+            summary = (("Stopped. " if stopped else "")
+                       + f"{'Moved' if mode == 'move' else 'Copied'} {done_files:,} file(s). "
+                       f"{skipped:,} already in place.")
+            self._set_busy(False, summary)
+            if errors:
+                shown = "\n".join(errors[:6]) + ("\n..." if len(errors) > 6 else "")
+                messagebox.showwarning(APP_NAME, f"{summary}\n\n{len(errors)} problem(s):\n{shown}")
+            else:
+                messagebox.showinfo(APP_NAME, summary)
+            self.scan()  # reflect the new reality
+        elif kind == "undo_done":
+            errors = msg[1]
+            remaining = msg[2] if len(msg) > 2 else None
+            try:
+                if remaining:  # stopped early: keep what's left so Undo can be pressed again
+                    data = json.loads(UNDO_FILE.read_text())
+                    data["entries"] = remaining
+                    UNDO_FILE.write_text(json.dumps(data))
+                else:
+                    UNDO_FILE.unlink()
+            except (OSError, ValueError):
+                pass
+            self._set_busy(False, "Undo stopped - press Undo again to finish." if remaining else
+                           "Undo complete." if not errors else f"Undo finished with {len(errors)} problem(s).")
+            if errors:
+                messagebox.showwarning(APP_NAME, "Some files couldn't be restored:\n" + "\n".join(errors[:6]))
+            if self.src_var.get().strip():
+                self.scan()
+
+    # ---- config / exit ----------------------------------------------------
+    def _save_config(self):
+        cfg = {"source": self.src_var.get().strip(), "dest": self.dst_var.get().strip(),
+               "recursive": self.recursive_var.get(), "mode": self.mode_var.get(),
+               "structure": self.structure_var.get(), "dups": self.dup_var.get(),
+               "prune": self.prune_var.get(), "profile": self.profile_var.get(),
+               "saves": self.saves_var.get(), "deep": self.deep_var.get(),
+               "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
+               "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
+               "delarch": self.delarch_var.get()}
+        try:
+            CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+        except OSError:
+            pass
+
+    def _on_close(self):
+        self._save_config()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    App().mainloop()
