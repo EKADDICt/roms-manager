@@ -1708,16 +1708,79 @@ def nsz_command(custom: str = ""):
     return None
 
 
+class _SafeStream:
+    """Text stream that never raises: writing to a missing or broken console is dropped."""
+
+    def __init__(self, raw=None):
+        self._raw = raw
+        self.encoding = getattr(raw, "encoding", None) or "utf-8"
+        self.errors = "replace"
+
+    def write(self, s):
+        if self._raw is not None:
+            try:
+                return self._raw.write(s)
+            except (OSError, ValueError):
+                self._raw = None  # the handle is gone: drop output from now on
+        return len(s)
+
+    def flush(self):
+        if self._raw is not None:
+            try:
+                self._raw.flush()
+            except (OSError, ValueError):
+                self._raw = None
+
+    def isatty(self):
+        return False
+
+    def writable(self):
+        return True
+
+    def fileno(self):
+        if self._raw is None:
+            raise OSError("no console")
+        return self._raw.fileno()
+
+
+def ensure_stdio():
+    """Give the windowed .exe a usable sys.stdout / sys.stderr.
+
+    PyInstaller --windowed starts the app, and every multiprocessing worker nsz spawns,
+    with sys.stdout / sys.stderr = None, and nsz print()s from those workers. Use the
+    real handle when the parent passed one (a pipe: `--run-nsz` started by the app),
+    otherwise a sink that swallows output."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if getattr(sys, name) is not None:
+            continue
+        raw = None
+        try:
+            raw = open(fd, "w", encoding="utf-8", errors="replace", buffering=1, closefd=False)
+        except (OSError, ValueError):
+            pass
+        setattr(sys, name, _SafeStream(raw))
+
+
+def _selftest_worker():
+    print("worker stdout ok")
+    sys.stderr.write("worker stderr ok\n")
+    sys.stdout.flush()
+
+
+def run_selftest_worker() -> int:
+    """`<exe> --selftest-worker`: start one multiprocessing worker that prints, the way
+    nsz's compression workers do. Exit 0 when it didn't crash (used by the build check)."""
+    import multiprocessing
+    p = multiprocessing.Process(target=_selftest_worker)
+    p.start()
+    p.join(120)
+    print(f"worker exit code: {p.exitcode}")
+    return 0 if p.exitcode == 0 else 1
+
+
 def run_bundled_nsz(args: list) -> int:
     """Run the nsz bundled into the .exe as if it were the `nsz` program."""
     sys.argv[:] = ["nsz"] + list(args)
-    for name, fd in (("stdout", 1), ("stderr", 2)):  # windowed .exe may start without them
-        if getattr(sys, name) is None:
-            try:
-                setattr(sys, name, open(fd, "w", encoding="utf-8", errors="replace",
-                                        buffering=1, closefd=False))
-            except OSError:
-                setattr(sys, name, open(os.devnull, "w"))
     from nsz import main  # noqa: PyInstaller picks this up and bundles nsz
     try:
         main()
@@ -3414,7 +3477,10 @@ class App(tk.Tk):
 
 if __name__ == "__main__":
     import multiprocessing
+    ensure_stdio()  # before freeze_support: in the .exe, nsz's workers run from there
     multiprocessing.freeze_support()  # nsz starts worker processes; needed in the .exe
     if len(sys.argv) > 1 and sys.argv[1] == RUN_NSZ_FLAG:
         sys.exit(run_bundled_nsz(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest-worker":
+        sys.exit(run_selftest_worker())
     App().mainloop()

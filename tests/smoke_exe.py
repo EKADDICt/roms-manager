@@ -3,7 +3,8 @@
 1. the bundled nsz answers --help
 2. the bundled nsz starts its worker processes and reports missing keys (error 703)
    the way the app expects (JSON lines on stdout), with no keys on this machine
-3. the GUI starts and is still running after a few seconds (then it's closed)
+3. a multiprocessing worker spawned by the windowed .exe can print without crashing
+4. the GUI starts and is still running after a few seconds (then it's closed)
 """
 import os, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -44,6 +45,11 @@ p = run([exe, "--run-nsz", "--machine-readable", "-i", str(fake)])
 ck("bundled nsz reports missing keys as JSON (error 703), exits 1 without hanging",
    '"code": 703' in p.stdout and p.returncode == 1,
    f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
+
+p = run([exe, "--selftest-worker"])
+ck("a multiprocessing worker can print (what nsz's compression workers do)",
+   p.returncode == 0 and "worker exit code: 0" in p.stdout,
+   f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-3000:]}")
 
 gui = subprocess.Popen([exe], cwd=home, env=env)
 time.sleep(15)
