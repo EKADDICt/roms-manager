@@ -1385,6 +1385,10 @@ def migrate_saves_sc64(src: Path, dst: Path, log: list):
 
 ARCHIVE_JUNK = IGNORE_EXT | {".diz", ".sfv"}
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+FROZEN = bool(getattr(sys, "frozen", False))  # running as the PyInstaller .exe
+RUN_NSZ_FLAG = "--run-nsz"  # `<exe> --run-nsz <nsz args>` runs the bundled nsz
+# Folder of the app: the .exe's folder when frozen (__file__ is a temp dir there)
+APP_DIR = Path(sys.executable if FROZEN else __file__).resolve().parent
 _7Z_PATHS = (r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe",
              "/usr/local/bin/7zz", "/opt/homebrew/bin/7zz", "/opt/homebrew/bin/7z")
 
@@ -1665,10 +1669,22 @@ def nsz_command(custom: str = ""):
     if custom:
         p = Path(custom).expanduser()
         if p.is_file():
-            return [sys.executable, str(p)] if p.suffix.lower() == ".py" else [str(p)]
+            if p.suffix.lower() != ".py":
+                return [str(p)]
+            py = (shutil.which("python") or shutil.which("python3")) if FROZEN else sys.executable
+            if py:
+                return [py, str(p)]
     found = shutil.which("nsz")
     if found:
         return [found]
+    if FROZEN:  # the .exe build carries nsz inside and runs it as `<exe> --run-nsz ...`
+        try:
+            import importlib.util
+            if importlib.util.find_spec("nsz"):
+                return [sys.executable, RUN_NSZ_FLAG]
+        except (ImportError, ValueError):
+            pass
+        return None  # sys.executable is this app, not Python: nothing else can work
     try:
         import sysconfig
         dirs = {sysconfig.get_path("scripts")}
@@ -1690,6 +1706,24 @@ def nsz_command(custom: str = ""):
     except (ImportError, ValueError):
         pass
     return None
+
+
+def run_bundled_nsz(args: list) -> int:
+    """Run the nsz bundled into the .exe as if it were the `nsz` program."""
+    sys.argv[:] = ["nsz"] + list(args)
+    for name, fd in (("stdout", 1), ("stderr", 2)):  # windowed .exe may start without them
+        if getattr(sys, name) is None:
+            try:
+                setattr(sys, name, open(fd, "w", encoding="utf-8", errors="replace",
+                                        buffering=1, closefd=False))
+            except OSError:
+                setattr(sys, name, open(os.devnull, "w"))
+    from nsz import main  # noqa: PyInstaller picks this up and bundles nsz
+    try:
+        main()
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+    return 0
 
 
 def nsz_key_dirs() -> list:
@@ -1958,7 +1992,7 @@ NXFV_MAX_WINDOWS = 8
 
 def nxfv_candidates() -> list:
     """Usual places for NxFileViewer.exe (no installer, so these are guesses)."""
-    here = Path(__file__).resolve().parent
+    here = APP_DIR
     dirs = [here, here / "NxFileViewer", here / "tools", here / "tools" / "NxFileViewer"]
     for var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
         v = os.environ.get(var)
@@ -3375,4 +3409,8 @@ class App(tk.Tk):
 
 
 if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()  # nsz starts worker processes; needed in the .exe
+    if len(sys.argv) > 1 and sys.argv[1] == RUN_NSZ_FLAG:
+        sys.exit(run_bundled_nsz(sys.argv[2:]))
     App().mainloop()

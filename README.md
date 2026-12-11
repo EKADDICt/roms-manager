@@ -49,9 +49,22 @@ files, verify hash/signature, see missing keys).
 - macOS / Linux: launched through `wine` if it's on PATH (untested; .NET 8 must be set up in Wine).
   Up to 8 windows per click.
 
+## Windows .exe
+`ROMsManager.exe` is a single file: no Python needed. It's built by GitHub Actions
+(`.github/workflows/build-exe.yml`, PyInstaller `--onefile --windowed`) on every push / PR:
+open the run under **Actions > Build Windows .exe** and download **ROMsManager-windows**.
+Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
+- nsz (and py7zr for .7z) are bundled inside; the .exe runs its own nsz as
+  `ROMsManager.exe --run-nsz <nsz args>`. An `nsz` on PATH or a picked nsz.exe still wins.
+- NxFileViewer is not bundled (separate GPL app): put `NxFileViewer.exe` next to
+  `ROMsManager.exe` (or in `NxFileViewer\` / `tools\` beside it) or pick it once.
+- The .exe is unsigned, so Windows SmartScreen may warn: More info > Run anyway.
+- Build it yourself on Windows: `pip install pyinstaller nsz py7zr`, then the `pyinstaller`
+  line from the workflow; `python tests/smoke_exe.py dist/ROMsManager.exe` checks it.
+
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. nsz is tested with a stand-in program that speaks its
