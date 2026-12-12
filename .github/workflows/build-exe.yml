@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write  # only used to attach the .exe to a release when a v* tag is pushed
+  contents: write  # only used to attach the zip to a release when a v* tag is pushed
 
 jobs:
   windows-exe:
@@ -21,10 +21,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tools and bundled extras
+      # PyInstaller is installed from source so its bootloader (the small launcher inside
+      # ROMsManager.exe) is compiled here instead of the prebuilt one shared by countless
+      # other programs; antivirus heuristics flag that shared one far more often.
+      - name: Install build tools and bundled extras (pinned)
+        env:
+          PYINSTALLER_COMPILE_BOOTLOADER: "1"
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller nsz py7zr pillow
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip install --no-binary pyinstaller -r requirements-build.txt
 
       - name: Run the tests
         shell: bash
@@ -36,10 +41,14 @@ jobs:
           done
           exit $status
 
-      - name: Build ROMsManager.exe
+      # --onedir (a folder with ROMsManager.exe + _internal\) instead of --onefile: a one-file
+      # exe unpacks itself to %TEMP% and runs from there, a pattern antivirus heuristics
+      # associate with droppers. --noupx: packed executables are flagged too.
+      - name: Build ROMsManager (folder)
         run: >
-          pyinstaller rom_organizer.py --onefile --windowed --noconfirm
+          pyinstaller rom_organizer.py --onedir --windowed --noconfirm --noupx
           --name ROMsManager --icon assets/icon.ico
+          --version-file assets/version_info.txt
           --collect-all nsz
           --collect-submodules enlighten --collect-submodules blessed --collect-submodules jinxed
           --collect-submodules py7zr
@@ -47,16 +56,34 @@ jobs:
 
       - name: Smoke-test the .exe
         timeout-minutes: 10
-        run: python tests/smoke_exe.py dist/ROMsManager.exe
+        run: python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
 
+      - name: Zip it and write SHA256 checksums
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/ROMsManager -DestinationPath dist/ROMsManager-windows.zip
+          $lines = foreach ($f in @("dist/ROMsManager/ROMsManager.exe", "dist/ROMsManager-windows.zip")) {
+            "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower(), (Split-Path $f -Leaf)
+          }
+          $lines | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Copy-Item dist/SHA256SUMS.txt dist/ROMsManager/
+          Get-Content dist/SHA256SUMS.txt
+          "## SHA256" >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+          Get-Content dist/SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      # the download is a zip of the ROMsManager folder: extract it, run ROMsManager.exe
       - uses: actions/upload-artifact@v7
         with:
           name: ROMsManager-windows
-          path: dist/ROMsManager.exe
+          path: dist/ROMsManager/
           if-no-files-found: error
 
       - name: Attach to the release (v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/ROMsManager.exe
+          files: |
+            dist/ROMsManager-windows.zip
+            dist/SHA256SUMS.txt

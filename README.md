@@ -113,19 +113,41 @@ Select a game: its cover shows in the **Cover** panel on the right. Where it com
   the icon in the file), Neo Geo and arcade have no online source here; use local images or Set from file.
 
 ## Windows .exe
-`ROMsManager.exe` is a single file: no Python needed. It's built by GitHub Actions
-(`.github/workflows/build-exe.yml`, PyInstaller `--onefile --windowed`) on every push / PR:
-open the run under **Actions > Build Windows .exe** and download **ROMsManager-windows**.
-Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
-- nsz, py7zr (for .7z) and Pillow (JPG covers, resizing) are bundled inside; the .exe runs its own nsz as
+A ready-to-run Windows build (no Python needed), made by GitHub Actions
+(`.github/workflows/build-exe.yml`, PyInstaller `--onedir --windowed`) on every push / PR:
+open the run under **Actions > Build Windows .exe**, download **ROMsManager-windows**, extract
+the whole folder and run `ROMsManager.exe` inside it (keep the `_internal` folder next to it).
+Pushing a tag like `v1.0` also attaches `ROMsManager-windows.zip` and `SHA256SUMS.txt` to a release.
+- nsz, py7zr (for .7z) and Pillow (JPG covers, resizing) are bundled; the .exe runs its own nsz as
   `ROMsManager.exe --run-nsz <nsz args>`. An `nsz` on PATH or a picked nsz.exe still wins.
 - NxFileViewer is not bundled (separate GPL app): put `NxFileViewer.exe` next to
   `ROMsManager.exe` (or in `NxFileViewer\` / `tools\` beside it) or pick it once.
-- The .exe is unsigned, so Windows SmartScreen may warn: More info > Run anyway.
 - Icon: an original red "N" tile drawn by `tools/make_icon.py` (Pillow), which writes
   `assets/icon.ico` (the .exe) and the small PNG embedded in the app (window / taskbar).
-- Build it yourself on Windows: `pip install pyinstaller nsz py7zr pillow`, then the `pyinstaller`
-  line from the workflow; `python tests/smoke_exe.py dist/ROMsManager.exe` checks it.
+  File properties (name, version, description) come from `assets/version_info.txt`.
+- Build it yourself on Windows: `pip install --no-binary pyinstaller -r requirements-build.txt`
+  (with `PYINSTALLER_COMPILE_BOOTLOADER=1` set and Visual Studio Build Tools installed), then the
+  `pyinstaller` line from the workflow; `python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe` checks it.
+
+### Antivirus warnings (false positives)
+The .exe is not code-signed, and PyInstaller-built programs are often flagged by antivirus
+heuristics (typical names: `Trojan:Win32/Wacatac`, `Win64/...Generic`, `ML.Attribute`). To make
+that less likely the build uses a folder instead of a self-extracting single file, no UPX packing,
+a bootloader compiled in the workflow, Windows version information and pinned tool versions.
+What the app itself does that a scanner may notice, all on purpose: it starts itself again as a
+hidden child process to run the bundled nsz (`--run-nsz`), stops those with `taskkill` when you
+press Stop, starts 7-Zip / NxFileViewer when you ask, reads your Switch `prod.keys`, and downloads
+covers only when you turn that on. It never installs anything when run as the .exe.
+- Check the file: compare `certutil -hashfile ROMsManager.exe SHA256` with `SHA256SUMS.txt` (also
+  shown in the run's summary page).
+- Report a false positive to Microsoft: https://www.microsoft.com/en-us/wdsi/filesubmission
+  (choose "Home customer", "Incorrectly detected as malware", upload the zip or ROMsManager.exe,
+  and give the detection name from Windows Security > Protection history). Other antivirus
+  vendors have similar forms.
+- The real fix is code signing. Options: SignPath Foundation (free certificates for open-source
+  projects, needs the repository to be public and an application), Microsoft's Azure Artifact
+  Signing (formerly Trusted Signing; Basic tier about 10 USD / month, needs an identity check:
+  https://azure.microsoft.com/pricing/details/artifact-signing/), or a regular OV / EV certificate from a CA.
 
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine

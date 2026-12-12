@@ -1,4 +1,4 @@
-"""Smoke-test the built .exe: python tests/smoke_exe.py dist/ROMsManager.exe
+"""Smoke-test the built .exe: python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
 
 1. the bundled nsz answers --help
 2. the bundled nsz starts its worker processes and reports missing keys (error 703)
@@ -17,7 +17,7 @@ fails = 0
 
 
 def run(args, timeout=180):
-    """Run the exe; on timeout kill the whole process tree (the onefile bootloader
+    """Run the exe; on timeout kill the whole process tree (the bootloader
     starts a child, and nsz starts workers) so the pipes close and we don't hang."""
     p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          cwd=home, env=env)

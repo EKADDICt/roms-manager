@@ -1,0 +1,7 @@
+# Exact versions used to build ROMsManager.exe (GitHub Actions). Bump on purpose, not by accident.
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
+nsz==5.0.0
+py7zr==1.1.4
+pillow==13.0.0
+pycryptodome==4.7.0
