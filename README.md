@@ -3,7 +3,9 @@
 A desktop app that sorts a ROM collection for the device you play it on. It works out which
 console each file is for, sorts the files into the folders your flash cart or FPGA console
 expects, and can undo what it did. It also handles Nintendo Switch NSP / NSZ / XCI / XCZ
-compression, PlayStation `.pkg` files and game covers.
+compression, PlayStation `.pkg` files and game covers. The list is split into one tab per
+maker (Nintendo, Sony, Sega, Analogue...), and the window can be themed (Classic, PS1 Modern,
+Midnight).
 
 It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build is
 produced by GitHub Actions.
@@ -29,14 +31,20 @@ produced by GitHub Actions.
 ---
 
 ## Download (Windows)
-1. Open **Actions > Build Windows .exe** in this repository and pick the latest successful run.
-2. Download the **ROMsManager-windows** artifact (a zip) and extract it.
+1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
+   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.2 at the time of writing).
+2. Extract the whole zip.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
 
-Releases (**Releases** page) have `ROMsManager-v<version>-win-x64.zip` and `SHA256SUMS.txt`:
-pushing a tag like `v0.1` builds and publishes them (v0.x tags are marked pre-release; notes
-come from `.github/release-notes/<tag>.md`). The build needs no Python, and it already includes nsz, py7zr,
+For an untested build of the latest code, open **Actions > Build Windows .exe**, pick the latest
+successful run and download the **ROMsManager-windows** artifact.
+
+**Publishing a release:** add `.github/release-notes/v<version>.md` and bump the version (see
+[Building the .exe yourself](#building-the-exe-yourself)). Then open **Actions > Build Windows
+.exe > Run workflow**, pick `main` and type the version, for example `0.3`. Pushing a `v0.3` tag
+does the same. The run creates the tag and publishes the zip and `SHA256SUMS.txt`; v0.x
+releases are marked pre-release. The build needs no Python, and it already includes nsz, py7zr,
 Pillow and pycryptodome. Because the .exe is not code-signed, Windows SmartScreen may warn the
 first time (click More info > Run anyway). See
 [Antivirus warnings](#antivirus-warnings-and-checksums).
