@@ -75,6 +75,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "ROM Organizer"
+APP_VERSION = "0.1.0"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
 
@@ -3522,7 +3523,7 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP_NAME)
+        self.title(f"{APP_NAME} {APP_VERSION}")
         try:  # window / taskbar icon (the .exe file icon comes from assets/icon.ico)
             self._icon = tk.PhotoImage(data="".join(APP_ICON_PNG))
             self.iconphoto(True, self._icon)

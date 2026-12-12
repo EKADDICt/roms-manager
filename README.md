@@ -34,8 +34,9 @@ produced by GitHub Actions.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
 
-When a tag like `v1.0` is pushed, `ROMsManager-windows.zip` and `SHA256SUMS.txt` are also
-attached to a GitHub release. The build needs no Python, and it already includes nsz, py7zr,
+Releases (**Releases** page) have `ROMsManager-v<version>-win-x64.zip` and `SHA256SUMS.txt`:
+pushing a tag like `v0.1` builds and publishes them (v0.x tags are marked pre-release; notes
+come from `.github/release-notes/<tag>.md`). The build needs no Python, and it already includes nsz, py7zr,
 Pillow and pycryptodome. Because the .exe is not code-signed, Windows SmartScreen may warn the
 first time (click More info > Run anyway). See
 [Antivirus warnings](#antivirus-warnings-and-checksums).
@@ -249,7 +250,7 @@ python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
 ```
 - `assets/icon.ico` and the small window icon are drawn by `tools/make_icon.py`.
 - File properties (name, version, description) come from `assets/version_info.txt`; bump the
-  version there for a release.
+  version there and `APP_VERSION` in `rom_organizer.py` for a release.
 
 ## Tests
 ```
