@@ -64,6 +64,8 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 - NxFileViewer is not bundled (separate GPL app): put `NxFileViewer.exe` next to
   `ROMsManager.exe` (or in `NxFileViewer\` / `tools\` beside it) or pick it once.
 - The .exe is unsigned, so Windows SmartScreen may warn: More info > Run anyway.
+- Icon: an original red "N" tile drawn by `tools/make_icon.py` (Pillow), which writes
+  `assets/icon.ico` (the .exe) and the small PNG embedded in the app (window / taskbar).
 - Build it yourself on Windows: `pip install pyinstaller nsz py7zr`, then the `pyinstaller`
   line from the workflow; `python tests/smoke_exe.py dist/ROMsManager.exe` checks it.
 

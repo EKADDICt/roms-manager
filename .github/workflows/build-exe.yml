@@ -39,7 +39,7 @@ jobs:
       - name: Build ROMsManager.exe
         run: >
           pyinstaller rom_organizer.py --onefile --windowed --noconfirm
-          --name ROMsManager
+          --name ROMsManager --icon assets/icon.ico
           --collect-all nsz
           --collect-submodules enlighten --collect-submodules blessed --collect-submodules jinxed
           --collect-submodules py7zr

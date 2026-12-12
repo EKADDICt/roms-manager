@@ -2148,6 +2148,47 @@ BG, PANEL, ACCENT, ACCENT_DK = "#f3f4f9", "#ffffff", "#4f6bed", "#3d55c4"
 TEXT, MUTED, BORDER = "#1f2430", "#7a8194", "#dfe2ea"
 FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
 
+APP_ICON_PNG = (  # 64x64 PNG, base64; regenerate with tools/make_icon.py
+    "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"
+)
+
 COLUMNS = {  # id: (heading, width, stretch, anchor)
     "name": ("File", 300, True, "w"),
     "system": ("System", 150, False, "w"),
@@ -2162,6 +2203,11 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_NAME)
+        try:  # window / taskbar icon (the .exe file icon comes from assets/icon.ico)
+            self._icon = tk.PhotoImage(data="".join(APP_ICON_PNG))
+            self.iconphoto(True, self._icon)
+        except Exception:
+            pass
         self.geometry("1220x760")
         self.minsize(1000, 600)
         self.cfg = load_config()
