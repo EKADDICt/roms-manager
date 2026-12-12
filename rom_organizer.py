@@ -1345,6 +1345,64 @@ def rom_release_type(rom) -> str:
     return release_type(rom.path.stem)
 
 
+# ---- list filters: region and type --------------------------------------
+FILTER_REGIONS = ["USA", "Europe", "Japan", "World", "Asia", "Korea", "Brazil", "Other", "Unknown"]
+_REGION_BUCKET = {
+    "USA": "USA", "Canada": "USA", "Europe": "Europe", "Germany": "Europe", "France": "Europe",
+    "Spain": "Europe", "Italy": "Europe", "Netherlands": "Europe", "Sweden": "Europe",
+    "UK": "Europe", "Scandinavia": "Europe", "Japan": "Japan", "World": "World",
+    "Asia": "Asia", "China": "Asia", "Hong Kong": "Asia", "Taiwan": "Asia",
+    "Korea": "Korea", "Brazil": "Brazil", "Unknown": "Unknown", "": "Unknown",
+}
+FILTER_TYPES = ["Games", "Updates", "DLC", "Demos", "Betas & Prototypes", "Hacks & Translations",
+                "Homebrew", "Unlicensed", "Apps & other"]
+_SWITCH_TID = re.compile(r"\[(0100[0-9A-F]{12})\]", re.I)
+
+
+def region_buckets(region: str) -> set:
+    """Filter buckets of a region text: 'USA/Europe' -> {'USA', 'Europe'}, 'Australia' -> {'Other'}."""
+    parts = [p.strip() for p in (region or "Unknown").split("/")]
+    return {_REGION_BUCKET.get(p, "Other") for p in parts} or {"Unknown"}
+
+
+def switch_kind(name: str) -> str:
+    """Game / Update / DLC of a Switch file from its [TitleID] or [UPD] / [DLC] tags."""
+    tags = " ".join(re.findall(r"[\(\[]([^\)\]]*)[\)\]]", name)).lower()
+    if re.search(r"\b(upd|update|patch)\b", tags):
+        return "Updates"
+    if re.search(r"\b(dlc|addon|add-on)\b", tags):
+        return "DLC"
+    m = _SWITCH_TID.search(name)
+    if m:
+        tail = m.group(1).upper()[-3:]
+        if tail == "800":
+            return "Updates"
+        if tail != "000":
+            return "DLC"
+    return "Games"
+
+
+def rom_type(rom) -> str:
+    """Type shown by the Type filter (one of FILTER_TYPES)."""
+    info = getattr(rom, "pkg", None)
+    if info and info.get("kind"):
+        return {"Game": "Games", "Update": "Updates", "DLC": "DLC"}.get(info["kind"],
+                                                                        "Apps & other")
+    if rom.path.suffix.lower() in (".nsp", ".nsz", ".xci", ".xcz"):
+        kind = switch_kind(rom.path.name)
+        if kind != "Games":
+            return kind
+    rt = release_type(rom.path.stem)
+    return "Games" if rt == "Official" else rt
+
+
+def passes_filters(rom, hidden_regions=(), hidden_types=()) -> bool:
+    """True when the ROM isn't hidden: some region of it is shown, and its type is shown."""
+    if hidden_regions and not (region_buckets(rom.region) - set(hidden_regions)):
+        return False
+    return not (hidden_types and rom_type(rom) in hidden_types)
+
+
 def name_prefix(rom: Rom, n: int = 3) -> str:
     t = re.sub(r"[^A-Za-z0-9]", "", sort_name(rom))[:n]
     return (t[:1].upper() + t[1:].lower()) or "_"
@@ -3625,6 +3683,23 @@ class App(tk.Tk):
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *a: self._schedule_refresh())
         ttk.Entry(bar, textvariable=self.search_var, width=30).pack(side="left", padx=8)
+        self.hidden_regions = set(self.cfg.get("hide_regions", [])) & set(FILTER_REGIONS)
+        self.hidden_types = set(self.cfg.get("hide_types", [])) & set(FILTER_TYPES)
+        fbar = ttk.Frame(main, style="Card.TFrame")  # second row: filters + count
+        fbar.pack(fill="x", pady=(0, 8))
+        ttk.Label(fbar, text="Show", style="Card.TLabel").pack(side="left")
+        self.region_btn = ttk.Menubutton(fbar, width=14)
+        self.region_btn.pack(side="left", padx=(8, 6))
+        self.region_menu = tk.Menu(self.region_btn, tearoff=0,
+                                   postcommand=lambda: self._fill_filter_menu("region"))
+        self.region_btn["menu"] = self.region_menu
+        self.type_btn = ttk.Menubutton(fbar, width=14)
+        self.type_btn.pack(side="left")
+        self.type_menu = tk.Menu(self.type_btn, tearoff=0,
+                                 postcommand=lambda: self._fill_filter_menu("type"))
+        self.type_btn["menu"] = self.type_menu
+        self._filter_vars = {}
+        self._update_filter_labels()
         ttk.Button(bar, text="Assign system...", command=self.assign_system).pack(side="left")
         # Switch: one click compresses the selected NSP/XCI (or all listed) with the saved
         # settings; the first time (no nsz or keys yet) it opens the settings window instead
@@ -3635,7 +3710,7 @@ class App(tk.Tk):
         self.nsz_btn = ttk.Button(bar, text="Switch NSZ...", command=self.open_switch_tools)
         self.nsz_btn.pack(side="left", padx=(8, 0))
         self.count_var = tk.StringVar()
-        ttk.Label(bar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
+        ttk.Label(fbar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -4372,7 +4447,7 @@ class App(tk.Tk):
         dest_root = self._dest_path()
         query = self.search_var.get().strip().lower()
         rows = [r for r in self.roms
-                if self._in_filter(r.system)
+                if self._in_filter(r.system) and self._visible_by_filters(r)
                 and (not query or query in r.path.name.lower()
                      or (r.pkg and query in " ".join((r.pkg.get("title", ""), r.pkg.get(
                          "title_id", ""), r.pkg.get("content_id", ""))).lower()))]
@@ -4432,11 +4507,59 @@ class App(tk.Tk):
             arrow = (" v" if self.sort_rev else " ^") if cid == self.sort_col else ""
             self.tree.heading(cid, text=title + arrow)
         total = sum(r.size for r in rows)
-        self.count_var.set(f"{len(rows):,} shown  -  {human(total)}" if self.roms else "")
+        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        self.count_var.set((f"{len(rows):,} shown  -  {human(total)}"
+                            + (f"  ({hidden:,} hidden by filters)" if hidden else ""))
+                           if self.roms else "")
 
     def sort_by(self, col):
         self.sort_rev = (not self.sort_rev) if col == self.sort_col else False
         self.sort_col = col
+        self.refresh()
+
+    # ---- region / type filters ---------------------------------------------
+    def _visible_by_filters(self, r):
+        return passes_filters(r, self.hidden_regions, self.hidden_types)
+
+    def _update_filter_labels(self):
+        for btn, hidden, total, name in ((self.region_btn, self.hidden_regions, FILTER_REGIONS,
+                                          "Region"), (self.type_btn, self.hidden_types,
+                                                      FILTER_TYPES, "Type")):
+            shown = len(total) - len(hidden)
+            btn.config(text=f"{name}: " + ("All" if not hidden else f"{shown} of {len(total)}"))
+
+    def _fill_filter_menu(self, which):
+        menu = self.region_menu if which == "region" else self.type_menu
+        values = FILTER_REGIONS if which == "region" else FILTER_TYPES
+        hidden = self.hidden_regions if which == "region" else self.hidden_types
+        counts = Counter()
+        for r in self.roms:
+            if which == "region":
+                counts.update(region_buckets(r.region))
+            else:
+                counts[rom_type(r)] += 1
+        menu.delete(0, "end")
+        menu.add_command(label="Show all", command=lambda: self._set_filter(which, set()))
+        menu.add_command(label="Hide all", command=lambda: self._set_filter(which, set(values)))
+        menu.add_separator()
+        for v in values:
+            var = tk.BooleanVar(value=v not in hidden)
+            self._filter_vars[(which, v)] = var
+            menu.add_checkbutton(label=f"{v}   ({counts[v]:,})" if self.roms else v,
+                                 variable=var, command=lambda v=v: self._toggle_filter(which, v))
+
+    def _toggle_filter(self, which, value):
+        hidden = set(self.hidden_regions if which == "region" else self.hidden_types)
+        hidden ^= {value}
+        self._set_filter(which, hidden)
+
+    def _set_filter(self, which, hidden):
+        if which == "region":
+            self.hidden_regions = set(hidden)
+        else:
+            self.hidden_types = set(hidden)
+        self._update_filter_labels()
+        self._update_sidebar()
         self.refresh()
 
     def _in_filter(self, system):
@@ -4445,7 +4568,7 @@ class App(tk.Tk):
 
     def _update_sidebar(self):
         self._update_ps_row()
-        counts = Counter(r.system for r in self.roms)
+        counts = Counter(r.system for r in self.roms if self._visible_by_filters(r))
         makers = defaultdict(list)
         for name in counts:
             makers[maker_of(name)].append(name)
@@ -4453,7 +4576,7 @@ class App(tk.Tk):
         if f and not (f[1:] in makers if f.startswith("@") else f in counts):
             self.system_filter = f = None
         self.side.delete(*self.side.get_children())
-        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({len(self.roms):,})")
+        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({sum(counts.values()):,})")
         for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
             total = sum(counts[n] for n in makers[mk])
             label = "Unknown" if mk == "_Unknown" else mk
@@ -4701,6 +4824,9 @@ class App(tk.Tk):
 
         mode = self.mode_var.get()
         msg = f"{mode.capitalize()} {len(plan):,} {scope} ROM(s) into:\n{dest}\n"
+        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        if hidden and scope == "listed":
+            msg += f"\n{hidden:,} ROM(s) hidden by the region / type filters are left as they are.\n"
         unknown = sum(1 for r, *_ in plan if r.system == "Unknown")
         if unknown:
             msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
@@ -4774,8 +4900,11 @@ class App(tk.Tk):
         threading.Thread(target=undo_worker, args=(data, self.q, self.cancel), daemon=True).start()
 
     def export_csv(self):
-        if not self.roms:
-            messagebox.showinfo(APP_NAME, "Nothing to export yet.")
+        rows = [self.by_uid[int(i)] for i in self.tree.get_children() if int(i) in self.by_uid]
+        if not rows:
+            messagebox.showinfo(APP_NAME, "Nothing to export yet." if not self.roms else
+                                "Nothing is listed: check the search, system, region and "
+                                "type filters.")
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="roms.csv",
                                             filetypes=[("CSV", "*.csv")])
@@ -4786,14 +4915,14 @@ class App(tk.Tk):
                 w = csv.writer(f)
                 w.writerow(["File", "Path", "System", "Identified by", "Note", "Region",
                             "Size (bytes)", "Duplicate of", "Title", "Title ID", "Content ID",
-                            "Package type", "Version"])
-                for r in sorted(self.roms, key=lambda r: (r.system, r.path.name.lower())):
+                            "Package type", "Version", "Type"])
+                for r in sorted(rows, key=lambda r: (r.system, r.path.name.lower())):
                     pk = r.pkg or {}
                     w.writerow([r.path.name, str(r.path), r.system, r.how, r.note, r.region,
                                 r.size, r.dup_of, pk.get("title", ""), pk.get("title_id", ""),
                                 pk.get("content_id", ""), pk.get("kind", ""),
-                                pk.get("version", "")])
-            self.status_var.set(f"Exported {len(self.roms):,} rows to {path}")
+                                pk.get("version", ""), rom_type(r)])
+            self.status_var.set(f"Exported {len(rows):,} listed row(s) to {path}")
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Couldn't write the file:\n{e}")
 
@@ -5226,7 +5355,8 @@ class App(tk.Tk):
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
                "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
-               "covers_online": self.covers_online_var.get()}
+               "covers_online": self.covers_online_var.get(),
+               "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types)}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):

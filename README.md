@@ -70,6 +70,16 @@ files, verify hash/signature, see missing keys).
 - macOS / Linux: launched through `wine` if it's on PATH (untested; .NET 8 must be set up in Wine).
   Up to 8 windows per click.
 
+## Region and type filters
+**Show: Region / Type** above the list hide or show games instantly (checkboxes with counts,
+plus Show all / Hide all). Regions: USA, Europe, Japan, World, Asia, Korea, Brazil, Other,
+Unknown (from the name tags and PS content IDs; a "USA, Europe" game stays visible while either
+is on). Types: Games, Updates, DLC, Demos, Betas & Prototypes, Hacks & Translations, Homebrew,
+Unlicensed, Apps & other (name tags, PS package type, Switch title ID / [UPD] / [DLC]).
+They combine with the search and the system list, the sidebar counts follow them, and the
+choice is saved. **Organize** and **Export CSV** only use the listed games: hidden games are
+left where they are (the Organize confirmation says how many).
+
 ## Game covers
 Select a game: its cover shows in the **Cover** panel on the right. Where it comes from, in order:
 1. a cover you set yourself (**Set from file...**, PNG / JPG / GIF / BMP / WebP);
@@ -119,7 +129,7 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg, covers, switch_icon). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg, covers, switch_icon, filters). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. nsz is tested with a stand-in program that speaks its
