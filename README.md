@@ -299,6 +299,6 @@ to read the game's icon and title, and only the icon is saved. Use it with games
   downloaded on demand when you turn it on, and never redistributed.
 - The Windows build also bundles [py7zr](https://github.com/miurahr/py7zr) (LGPL-2.1+),
   [Pillow](https://python-pillow.org/) (MIT-CMU), [pycryptodome](https://www.pycryptodome.org/)
-  (BSD / public domain) and Python itself (PSF license), all unmodified.
+  (BSD-2-Clause / Unlicense / MIT) and Python itself (PSF license), all unmodified.
 - This repository has no license file yet. Until one is added, all rights are reserved by the
   author.
