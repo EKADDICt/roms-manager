@@ -3388,6 +3388,7 @@ def run_selftest_covers() -> int:
         photo = ImageTk.PhotoImage(im, master=root)
         size = (photo.width(), photo.height())
         root.destroy()
+        _aes()  # Switch icons: pycryptodome must be bundled too
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
