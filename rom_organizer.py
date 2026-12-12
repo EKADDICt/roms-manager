@@ -2459,6 +2459,9 @@ COVER_DIRS = ("covers", "cover", "boxart", "boxarts", "Named_Boxarts", "box", "i
 LIBRETRO_RAW = "https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Boxarts/{name}.png"
 LIBRETRO_SITE = "https://thumbnails.libretro.com/{system}/Named_Boxarts/{name}.png"
 LIBRETRO_TREE = "https://api.github.com/repos/libretro-thumbnails/{repo}/git/trees/{sha}"
+LIBRETRO_SITE_DIR = "https://thumbnails.libretro.com/{system}/Named_Boxarts/"
+COVER_MATCH_VERSION = 2              # bump when matching improves: older misses are retried
+COVER_FUZZY_MIN = 0.86               # closest-title score needed to use a listed name
 LIBRETRO_URL = "https://github.com/libretro-thumbnails/libretro-thumbnails"
 # our system name -> libretro playlist name(s) (one GitHub repo each)
 LIBRETRO_SYSTEMS = {
@@ -2614,30 +2617,91 @@ def cover_names(stem: str, region: str = "") -> list:
     return out[:8]
 
 
+_REGION_WORDS = {"usa", "us", "europe", "eu", "eur", "japan", "jp", "jpn", "world", "pal",
+                 "ntsc", "en", "fr", "de", "es", "it", "rev", "v1", "v10", "v11", "proto", "beta"}
+_ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8",
+          "ix": "9", "x": "10", "xi": "11", "xii": "12", "xiii": "13"}
+
+
+def _title_words(name: str) -> list:
+    """Words of a game's title for matching: tags, accents, punctuation, 'The', '&' and
+    roman numerals normalised. 'Legend of Zelda, The - A Link...' == 'The Legend of Zelda: A Link...'"""
+    import unicodedata
+    title, tags = _split_tags(name)
+    scene = not tags and re.search(r"[_.]", title) and " " not in title.strip()
+    if scene:
+        title = re.sub(r"[_.]+", " ", title)          # scene style: Super_Mario_World_USA
+    title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+    title = title.lower().replace("&", " and ")
+    title = re.sub(r",\s*the\b", " ", title)
+    words = re.findall(r"[a-z0-9]+", title)
+    if words and words[0] == "the":
+        words = words[1:]
+    words = [_ROMAN.get(w, w) for w in words]
+    if scene:  # 'Super_Mario_World_USA_SNES': drop trailing platform words, one region word
+        while len(words) > 1 and words[-1] in ("snes", "nes", "gba", "gb", "gbc", "n64", "nds",
+                                               "md", "sms", "gen", "psx", "ps1", "ps2", "psp"):
+            words.pop()
+        if len(words) > 1 and words[-1] in _REGION_WORDS:
+            words.pop()
+    return words
+
+
 def _base_key(name: str) -> str:
-    title, _ = _split_tags(name)
-    title = _the_variants(title)[-1] if title.lower().startswith("the ") else title
-    return re.sub(r"[^a-z0-9]+", "", title.lower())
+    return "".join(_title_words(name))
+
+
+def title_score(a: str, b: str) -> float:
+    """0..1 similarity of two game names (titles only)."""
+    import difflib
+    ka, kb = _base_key(a), _base_key(b)
+    if not ka or not kb:
+        return 0.0
+    if ka == kb:
+        return 1.0
+    wa, wb = set(_title_words(a)), set(_title_words(b))
+    jac = len(wa & wb) / len(wa | wb) if wa | wb else 0.0
+    score = max(difflib.SequenceMatcher(None, ka, kb).ratio(), jac)
+    if {w for w in wa if w.isdigit()} != {w for w in wb if w.isdigit()}:
+        score *= 0.5  # 'Final Fantasy 2' is a different game from 'Final Fantasy 3'
+    return score
+
+
+def _region_rank(name: str, region: str = "") -> int:
+    tags = " ".join(_split_tags(name)[1])
+    pref = ([region] if region and region not in ("Unknown", "Other") else []) + list(_REGION_PREF)
+    for i, r in enumerate(pref):
+        if r in tags:
+            return i
+    return len(pref)
+
+
+def rank_listed(names: list, query: str, region: str = "", limit: int = 30) -> list:
+    """Listed box-art names closest to query -> [(score, name)], best first."""
+    if not _base_key(query):
+        return []
+    want = _base_key(query)
+    out = []
+    for n in names:
+        k = _base_key(n)
+        if not k:
+            continue
+        # cheap filter before the slower ratio: share a word or a prefix
+        if k != want and not (set(_title_words(n)) & set(_title_words(query))) \
+                and k[:4] != want[:4]:
+            continue
+        out.append((round(title_score(query, n), 3), n))
+    out.sort(key=lambda t: (-t[0], _region_rank(t[1], region), len(t[1])))
+    return out[:limit]
 
 
 def best_listed(names: list, stem: str, region: str = ""):
-    """Pick the closest box-art name from a list of available names, or None.
-    Same title (ignoring tags, punctuation and 'The'), preferring your region."""
-    want = _base_key(stem)
-    if not want:
+    """Closest box-art name from a list of available names, or None. Same title ignoring
+    tags, punctuation, accents and 'The' first (your region preferred), else a close one."""
+    ranked = rank_listed(names, stem, region, limit=50)
+    if not ranked or ranked[0][0] < COVER_FUZZY_MIN:
         return None
-    same = [n for n in names if _base_key(n) == want]
-    if not same:
-        return None
-    pref = ([region] if region else []) + list(_REGION_PREF)
-
-    def score(n):
-        tags = " ".join(_split_tags(n)[1])
-        for i, r in enumerate(pref):
-            if r in tags:
-                return (i, len(n))
-        return (len(pref), len(n))
-    return min(same, key=score)
+    return ranked[0][1]
 
 
 def http_get(url: str, timeout: float = COVER_TIMEOUT):
@@ -2785,31 +2849,37 @@ class CoverCache:
                 pass
         self._set(key, {"source": "removed"})
 
-    def note_miss(self, key: str):
-        self._set(key, {"source": "miss", "time": int(__import__("time").time())})
+    def note_miss(self, key: str, why: str = ""):
+        self._set(key, {"source": "miss", "time": int(__import__("time").time()),
+                        "v": COVER_MATCH_VERSION, "why": why})
 
     def recent_miss(self, key: str) -> bool:
         e = self.entry(key)
         if e.get("source") == "removed":
             return True
-        return (e.get("source") == "miss"
+        return (e.get("source") == "miss" and e.get("v") == COVER_MATCH_VERSION
                 and __import__("time").time() - e.get("time", 0) < COVER_MISS_DAYS * 86400)
 
-    # -- box-art name lists (GitHub trees API, cached) ----------------------
-    def listing(self, repo: str, fetch=http_get):
-        """Names in libretro-thumbnails/<repo>/Named_Boxarts, cached for COVER_LIST_DAYS.
-        Returns [] when it can't be read (repo missing, rate limit ...)."""
+    # -- box-art name lists (cached) -----------------------------------------
+    def listing(self, system: str, fetch=http_get):
+        """Names in libretro-thumbnails for a libretro system ('Nintendo - Game Boy'),
+        cached for COVER_LIST_DAYS. Read from the GitHub API, else from the directory page
+        of thumbnails.libretro.com. Returns [] when neither can be read (an empty answer
+        is cached only when a server really said the folder is empty / missing)."""
         import time
-        f = self.root / "lists" / (re.sub(r"[^\w.-]", "_", repo) + ".json")
+        from urllib.parse import quote, unquote
+        f = self.root / "lists" / (re.sub(r"[^\w.-]", "_", system.replace(" ", "_")) + ".json")
         try:
             data = json.loads(f.read_text("utf-8"))
             if time.time() - data.get("time", 0) < COVER_LIST_DAYS * 86400:
                 return data.get("names", [])
         except (OSError, ValueError, AttributeError):
             pass
-        names = []
-        try:
+        names, answered = [], False
+        repo = system.replace(" ", "_")
+        try:  # GitHub trees API (60 requests / hour without an account)
             top = fetch(LIBRETRO_TREE.format(repo=repo, sha="master"))
+            answered = True
             sha = None
             for t in (json.loads(top).get("tree", []) if top else []):
                 if t.get("path") == "Named_Boxarts" and t.get("type") == "tree":
@@ -2819,57 +2889,106 @@ class CoverCache:
                 p = t.get("path", "")
                 if t.get("type") == "blob" and p.lower().endswith(".png"):
                     names.append(p[:-4])
-        except CoverOffline:
-            raise
-        except (ValueError, AttributeError, TypeError):
-            names = []
-        try:
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps({"time": int(time.time()), "names": names}), "utf-8")
-        except OSError:
-            pass
+        except (CoverOffline, ValueError, AttributeError, TypeError):
+            answered = False
+        if not names:  # directory listing of the libretro server
+            try:
+                page = fetch(LIBRETRO_SITE_DIR.format(system=quote(system)))
+                answered = answered or page is not None
+                text = (page or b"").decode("utf-8", "replace")
+                for href in re.findall(r'href="([^"?#]+?\.png)"', text, re.I):
+                    n = unquote(href.rsplit("/", 1)[-1])[:-4]
+                    if n and n not in names:
+                        names.append(n)
+            except CoverOffline:
+                pass
+        if names or answered:
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"time": int(time.time()), "names": names}), "utf-8")
+            except OSError:
+                pass
         return names
+
+
+def libretro_fetch(lr: str, name: str, fetch=http_get, state=None):
+    """Box-art PNG bytes of an exact libretro name, or None. GitHub first, then the
+    libretro server (from then on, if GitHub can't be reached). Raises CoverOffline
+    when neither answers."""
+    from urllib.parse import quote
+    state = state if state is not None else {"github": True}
+    fname = quote(libretro_name(name))
+    if state.get("github", True):
+        try:
+            data = fetch(LIBRETRO_RAW.format(repo=lr.replace(" ", "_"), name=fname))
+            return data if data and image_kind(data) else None
+        except CoverOffline:
+            state["github"] = False
+    data = fetch(LIBRETRO_SITE.format(system=quote(lr), name=fname))
+    return data if data and image_kind(data) else None
+
+
+def search_covers(system: str, query: str, region: str = "", cache: CoverCache = None,
+                  fetch=http_get, limit: int = 30):
+    """Candidates for the Search cover window -> ([(libretro system, name, score)], message)."""
+    repos = LIBRETRO_SYSTEMS.get(system)
+    if not repos:
+        return [], f"No free online box art for {system}."
+    out, offline = [], ""
+    for lr in repos:
+        try:
+            names = (cache or CoverCache()).listing(lr, fetch)
+        except CoverOffline as e:
+            names, offline = [], str(e)
+        out += [(lr, n, sc) for sc, n in rank_listed(names, query, region, limit)]
+    out.sort(key=lambda t: (-t[2], _region_rank(t[1], region)))
+    if out:
+        return out[:limit], ""
+    if offline:
+        return [], "Offline: couldn't read the list of covers."
+    return [], ("Nothing close in libretro-thumbnails (or its list couldn't be read). "
+                "You can still try the exact name you typed.")
 
 
 def libretro_lookup(system: str, stem: str, region: str = "", fetch=http_get,
                     cache: CoverCache = None):
     """Box art from libretro-thumbnails -> (bytes, "libretro: <name>") or (None, why).
+    Tries likely exact names, then the closest title in that system's list of names.
     Raises CoverOffline when no server answers at all."""
-    from urllib.parse import quote
     repos = LIBRETRO_SYSTEMS.get(system)
     if not repos:
-        return None, f"no online box art for {system}"
+        return None, f"no free online box art for {system} - use Set from file"
     tried, state = set(), {"github": True}
 
     def get(lr, name):
         if (lr, name) in tried:
             return None
         tried.add((lr, name))
-        fname = quote(libretro_name(name))
-        if state["github"]:
-            try:
-                return fetch(LIBRETRO_RAW.format(repo=lr.replace(" ", "_"), name=fname))
-            except CoverOffline:  # GitHub unreachable: use the libretro server from now on
-                state["github"] = False
-        return fetch(LIBRETRO_SITE.format(system=quote(lr), name=fname))
+        return libretro_fetch(lr, name, fetch, state)
 
     for lr in repos:
         for name in cover_names(stem, region):
             data = get(lr, name)
-            if data and image_kind(data):
+            if data:
                 return data, f"libretro: {name}"
     if cache is not None:  # no exact name: pick from the list of what exists
-        for lr in repos if state["github"] else ():
+        best = None
+        for lr in repos:
             try:
-                names = cache.listing(lr.replace(" ", "_"), fetch)
+                names = cache.listing(lr, fetch)
             except CoverOffline:
                 names = []
-            name = best_listed(names, stem, region)
-            if name:
-                data = get(lr, name)
-                if data and image_kind(data):
-                    return data, f"libretro: {name}"
-    return None, "not found in libretro-thumbnails"
+            ranked = rank_listed(names, stem, region, limit=5)
+            if ranked and (best is None or ranked[0][0] > best[0]):
+                best = (ranked[0][0], lr, ranked[0][1])
+        if best and best[0] >= COVER_FUZZY_MIN:
+            data = get(best[1], best[2])
+            if data:
+                return data, f"libretro: {best[2]}"
+        if best:
+            return None, (f"no match in libretro-thumbnails (closest: {best[2]}) - "
+                          "try Search cover...")
+    return None, "no match in libretro-thumbnails - try Search cover..."
 
 
 def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
@@ -2883,7 +3002,8 @@ def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
     if cache.recent_miss(key) and not force:
         e = cache.entry(key)
         return None, ("cover removed - use Find cover to look again"
-                      if e.get("source") == "removed" else "no cover found earlier")
+                      if e.get("source") == "removed" else
+                      (e.get("why") or "no cover found earlier") + " (checked recently)")
     local = local_cover_file(rom.path)
     if local:
         try:
@@ -2899,22 +3019,24 @@ def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
             if p:
                 return p, "icon stored in the package"
     if not online:
-        return None, "no cover (turn on online covers, or set one from a file)"
+        return None, ("online lookup is off - tick 'Look up covers online', or use "
+                      "Set from file")
     try:
         data, how = libretro_lookup(rom.system, cover_title(rom), rom.region, fetch, cache)
     except CoverOffline as e:
-        return None, f"offline - couldn't reach the cover server ({e})"
+        return None, f"offline - couldn't reach the cover servers ({e})"
     if data:
         p, why = cache.store(key, data, how)
         return (p, how) if p else (None, why)
-    cache.note_miss(key)
+    cache.note_miss(key, how)
     return None, how
 
 
 def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=http_get):
     """Find covers for many ROMs in the background. Posts ("cover_progress", i, n) and
-    finally ("cover_bulk_done", found, total, stopped, offline_message)."""
-    found, offline, stopped = 0, "", False
+    finally ("cover_bulk_done", found, total, stopped, offline_message, missing) where
+    missing = [(system, file name, why)] for the games still without a cover."""
+    found, offline, stopped, missing = 0, "", False, []
     for i, rom in enumerate(roms, 1):
         if cancel is not None and cancel.is_set():
             stopped = True
@@ -2928,8 +3050,27 @@ def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=ht
         elif msg.startswith("offline"):
             offline = msg
             break
+        else:
+            missing.append((rom.system, rom.path.name, msg))
         q.put(("cover_progress", i, len(roms)))
-    q.put(("cover_bulk_done", found, len(roms), stopped, offline))
+    q.put(("cover_bulk_done", found, len(roms), stopped, offline, missing))
+
+
+def missing_report(missing: list) -> str:
+    """Text listing the games without a cover, grouped by system."""
+    by = defaultdict(list)
+    for system, name, why in missing:
+        by[system].append((name, why))
+    lines = [f"{len(missing):,} game(s) without a cover", ""]
+    for system in sorted(by, key=lambda s: (-len(by[s]), s)):
+        items = by[system]
+        note = ("  (no free online box art: use Set from file or images next to the ROMs)"
+                if system not in LIBRETRO_SYSTEMS else "")
+        lines.append(f"{system}: {len(items):,}{note}")
+        for name, why in sorted(items):
+            lines.append(f"    {name}" + (f"  -  {why}" if why and not note else ""))
+        lines.append("")
+    return "\n".join(lines)
 
 
 def run_selftest_covers() -> int:
@@ -3245,6 +3386,7 @@ class App(tk.Tk):
         self.menu.add_separator()
         self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
         self.menu.add_command(label="Find cover", command=self.find_cover_now)
+        self.menu.add_command(label="Search cover...", command=self.search_cover)
         self.menu.add_command(label="Remove cover", command=self.remove_cover)
         self.menu.add_separator()
         self.menu.add_command(label="Remove from list", command=self.remove_selected)
@@ -3345,11 +3487,15 @@ class App(tk.Tk):
         self.covers_online_var = tk.BooleanVar(value=self.cfg.get("covers_online", False))
         ttk.Checkbutton(cov, text="Look up covers online", variable=self.covers_online_var,
                         style="Card.TCheckbutton").pack(side="bottom", anchor="w", pady=(10, 0))
+        row3 = ttk.Frame(cov, style="Card.TFrame")
+        row3.pack(side="bottom", fill="x", pady=(6, 0))
+        self.covers_all_btn = ttk.Button(row3, text="Covers for list", command=self.get_all_covers)
+        self.covers_all_btn.pack(side="left")
         row2 = ttk.Frame(cov, style="Card.TFrame")
         row2.pack(side="bottom", fill="x", pady=(6, 0))
         ttk.Button(row2, text="Find cover", command=self.find_cover_now).pack(side="left")
-        self.covers_all_btn = ttk.Button(row2, text="Covers for list", command=self.get_all_covers)
-        self.covers_all_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(row2, text="Search cover...", command=self.search_cover
+                   ).pack(side="left", padx=(6, 0))
         row = ttk.Frame(cov, style="Card.TFrame")
         row.pack(side="bottom", fill="x")
         ttk.Button(row, text="Set from file...", command=self.set_cover_from_file
@@ -3491,6 +3637,111 @@ class App(tk.Tk):
                                    "for a different one")
             return
         self._show_cover(rom, force=True)
+
+    def search_cover(self):
+        """Pick a cover from the closest libretro-thumbnails names, or type a name."""
+        rom = self._cover_rom()
+        if not rom:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Search cover")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        dlg.geometry("620x440")
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{rom.system}: {rom.path.name}", style="Muted.TLabel").pack(anchor="w")
+        top = ttk.Frame(frm)
+        top.pack(fill="x", pady=(8, 8))
+        query = tk.StringVar(value=_split_tags(cover_title(rom))[0])
+        ent = ttk.Entry(top, textvariable=query)
+        ent.pack(side="left", fill="x", expand=True)
+        box = tk.Listbox(frm, activestyle="none", font=(FONT, 10), height=12)
+        box.pack(fill="both", expand=True)
+        status = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=status, style="Muted.TLabel", wraplength=580).pack(
+            anchor="w", pady=(6, 0))
+        bottom = ttk.Frame(frm)
+        bottom.pack(fill="x", pady=(8, 0))
+        results, local_q = [], queue.Queue()
+        online_note = ("" if self.covers_online_var.get() else
+                       "Online lookup is off; searching anyway for this one game. ")
+
+        def run(target):
+            def work():
+                try:
+                    local_q.put(target())
+                except Exception as e:
+                    local_q.put(("error", str(e)))
+            threading.Thread(target=work, daemon=True).start()
+            poll()
+
+        def poll():
+            try:
+                res = local_q.get_nowait()
+            except queue.Empty:
+                if dlg.winfo_exists():
+                    dlg.after(100, poll)
+                return
+            if not dlg.winfo_exists():
+                return
+            if res[0] == "found":
+                results[:] = res[1]
+                box.delete(0, "end")
+                for lr, name, sc in results:
+                    box.insert("end", f"{name}    ({sc:.0%} match)")
+                status.set(online_note + (res[2] or f"{len(results)} match(es). "
+                                          "Double-click one to use it."))
+                if results:
+                    box.selection_set(0)
+            elif res[0] == "stored":
+                dlg.destroy()
+                self._show_cover(rom)
+            else:
+                status.set(res[1])
+
+        def do_search(_e=None):
+            status.set("Searching...")
+            q_text = query.get().strip()
+            run(lambda: ("found",) + search_covers(rom.system, q_text, rom.region, self.covers))
+
+        def use(lr, name):
+            def target():
+                try:
+                    data = libretro_fetch(lr, name)
+                except CoverOffline as e:
+                    return ("error", f"Offline: {e}")
+                if not data:
+                    return ("error", f"No cover named '{name}' in libretro-thumbnails.")
+                p, why = self.covers.store(self.covers.key(rom), data, f"libretro: {name}")
+                return ("stored",) if p else ("error", why)
+            status.set("Downloading...")
+            run(target)
+
+        def use_selected(_e=None):
+            sel = box.curselection()
+            if sel:
+                lr, name, _ = results[sel[0]]
+                use(lr, name)
+
+        def use_typed():
+            repos = LIBRETRO_SYSTEMS.get(rom.system)
+            if not repos:
+                status.set(f"No free online box art for {rom.system}.")
+                return
+            use(repos[0], query.get().strip())
+
+        ttk.Button(top, text="Search", command=do_search).pack(side="left", padx=(8, 0))
+        ttk.Button(bottom, text="Use selected", style="Accent.TButton",
+                   command=use_selected).pack(side="right")
+        ttk.Button(bottom, text="Try the exact name typed", command=use_typed
+                   ).pack(side="right", padx=8)
+        ttk.Button(bottom, text="Close", command=dlg.destroy).pack(side="left")
+        box.bind("<Double-Button-1>", use_selected)
+        ent.bind("<Return>", do_search)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        ent.focus_set()
+        do_search()
 
     def get_all_covers(self):
         if self.busy:
@@ -4624,7 +4875,8 @@ class App(tk.Tk):
         elif kind == "cover_progress":
             self._set_progress(msg[1], msg[2], "Covers:")
         elif kind == "cover_bulk_done":
-            _, found, total, stopped, offline = msg
+            _, found, total, stopped, offline = msg[:5]
+            missing = msg[5] if len(msg) > 5 else []
             text = (("Stopped. " if stopped else "") + f"Covers: {found:,} of {total:,} game(s) "
                     "have one.")
             self._set_busy(False, text + (" " + offline[:1].upper() + offline[1:]
@@ -4632,6 +4884,8 @@ class App(tk.Tk):
             rom = self._cover_rom(quiet=True)
             if rom:
                 self._show_cover(rom)
+            if missing and not offline:
+                self._show_text("Games without a cover", missing_report(missing))
         elif kind == "nsz_done":
             self._nsz_done(*msg[1:])
         elif kind == "nsz_installed":

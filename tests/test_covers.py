@@ -90,6 +90,36 @@ ck("best_listed: 'The' and punctuation ignored",
    "Legend of Zelda, The (USA)")
 
 
+# fuzzy matching
+W = ro._title_words
+ck("title words: tags, 'The', punctuation", W("The Legend of Zelda: A Link to the Past (USA) [!]")
+   == W("Legend of Zelda, The - A Link to the Past (Europe) (Rev 1)"), W("The Legend of Zelda: A"))
+ck("title words: accents, & and roman numerals",
+   W("Pokémon Snap (USA)") == W("Pokemon Snap") and W("Tom & Jerry") == W("Tom and Jerry")
+   and W("Final Fantasy VII (USA) (Disc 1)") == W("Final Fantasy 7"))
+ck("title words: 'World' kept in a plain name", W("Super Mario World") == ["super", "mario", "world"])
+ck("title words: scene style name", W("Super_Mario_World_USA_SNES") == W("Super Mario World (USA)"),
+   W("Super_Mario_World_USA_SNES"))
+lst2 = ["Legend of Zelda, The - A Link to the Past (USA)", "Final Fantasy III (USA)",
+        "Final Fantasy II (USA)", "Teenage Mutant Ninja Turtles IV - Turtles in Time (USA)",
+        "Street Fighter II Turbo (USA)", "Street Fighter II - The World Warrior (USA)",
+        "Pokemon - Red Version (USA, Europe)", "Pokemon - Blue Version (USA, Europe)"]
+ck("best_listed: ': ' vs ' - ' and 'The' moved",
+   ro.best_listed(lst2, "The Legend of Zelda: A Link to the Past (U) [!]") == lst2[0])
+ck("best_listed: III not confused with II", ro.best_listed(lst2, "Final Fantasy 3 (USA)") == lst2[1])
+ck("best_listed: sequel number must match", ro.best_listed(lst2[2:3], "Final Fantasy III (USA)") is None)
+ck("best_listed: small difference still found (subtitle missing a dash)",
+   ro.best_listed(lst2, "Teenage Mutant Ninja Turtles IV Turtles in Time (USA)") == lst2[3])
+ck("best_listed: different game in a series is not picked",
+   ro.best_listed(lst2, "Pokemon - Yellow Version (USA)") is None,
+   ro.rank_listed(lst2, "Pokemon - Yellow Version (USA)")[:2])
+ck("rank_listed: Street Fighter II candidates come first",
+   [n for _, n in ro.rank_listed(lst2, "Street Fighter II")][:2] ==
+   ["Street Fighter II Turbo (USA)", "Street Fighter II - The World Warrior (USA)"] or
+   {n for _, n in ro.rank_listed(lst2, "Street Fighter II")[:2]} ==
+   {"Street Fighter II Turbo (USA)", "Street Fighter II - The World Warrior (USA)"},
+   ro.rank_listed(lst2, "Street Fighter II"))
+
 # --- PS4 / PS5 package icon ---------------------------------------------------------
 def cnt_pkg(entries):
     h = bytearray(0x1000)
@@ -236,22 +266,53 @@ calls.clear()
 cache.listing(repo, fake_fetch({}))
 ck("cached name list is reused (no download)", not calls, calls)
 
+# name list from the libretro site's directory page when the GitHub API can't be used
+cs = ro.CoverCache(d / "cache_site")
+page = ('<html><a href="../">../</a><a href="Wario%20Land%20%28Japan%2C%20USA%29.png">W</a>'
+        '<a href="Mario%27s%20Tennis%20%28Japan%2C%20USA%29.png">M</a></html>').encode()
+site_dir = ro.LIBRETRO_SITE_DIR.format(system="Nintendo%20-%20Virtual%20Boy")
+rate = {ro.LIBRETRO_TREE.format(repo="Nintendo_-_Virtual_Boy", sha="master"):
+        ro.CoverOffline("HTTP 403"), site_dir: page}
+names = cs.listing("Nintendo - Virtual Boy", fake_fetch(rate))
+ck("name list from thumbnails.libretro.com directory page",
+   names == ["Wario Land (Japan, USA)", "Mario's Tennis (Japan, USA)"], names)
+cands, why = ro.search_covers("Virtual Boy", "wario land", "USA", cs, fake_fetch({}))
+ck("search_covers: ranked candidates from the cached list",
+   cands and cands[0][:2] == ("Nintendo - Virtual Boy", "Wario Land (Japan, USA)"), (cands, why))
+ck("search_covers: system with no source explains why",
+   ro.search_covers("Nintendo Switch", "x", "", cs, fake_fetch({}))[1].startswith("No free"))
+c_off = ro.CoverCache(d / "cache_off")
+ck("search_covers: offline says so", "Offline" in ro.search_covers(
+   "Virtual Boy", "wario", "", c_off, offline)[1] or
+   "couldn't be read" in ro.search_covers("Virtual Boy", "wario", "", c_off, offline)[1])
+ck("offline list is not cached as empty", not (d / "cache_off" / "lists").exists())
+ck("libretro_fetch: exact name", ro.libretro_fetch(
+   "Nintendo - Virtual Boy", "Wario Land (Japan, USA)", fake_fetch({ro.LIBRETRO_RAW.format(
+       repo="Nintendo_-_Virtual_Boy", name="Wario%20Land%20%28Japan%2C%20USA%29"): png()})) == png())
+
+# misses from an older matching version are retried
+co = ro.CoverCache(d / "cache_old")
+ro_old = R(lib / "Old Miss (USA).sfc")
+co._set(co.key(ro_old), {"source": "miss", "time": int(time.time())})
+ck("miss recorded by an older version is retried", not co.recent_miss(co.key(ro_old)))
+
 # online: nothing anywhere -> a miss, not asked again, force retries
 r6 = R(lib / "Unknown Thing (USA).sfc")
 calls.clear()
 pth, msg = ro.find_cover(r6, cache, online=True, fetch=fake_fetch({}))
-ck("not found: no cover, message", pth is None and "not found" in msg, msg)
+ck("not found: no cover, says to try Search cover", pth is None and "Search cover" in msg, msg)
 n_calls = len(calls)
 ck("not found: at most 8 names + 2 list requests", 0 < n_calls <= 10, calls)
 calls.clear()
 pth, msg = ro.find_cover(r6, cache, online=True, fetch=fake_fetch({}))
-ck("miss remembered: no new downloads", not calls and "earlier" in msg, (msg, calls))
+ck("miss remembered: no new downloads, same reason", not calls and "recently" in msg
+   and "no match" in msg, (msg, calls))
 calls.clear()
 ro.find_cover(r6, cache, online=True, fetch=fake_fetch({}), force=True)
 ck("force: looks again", len(calls) > 0)
 ck("system without online box art: no download",
    ro.find_cover(R(d / "x.nsp", "Nintendo Switch"), cache, True, fake_fetch({}))[1]
-   .startswith("no online box art"))
+   .startswith("no free online box art"))
 
 # manual cover + remove
 r7 = R(lib / "Manual (USA).sfc")
@@ -275,8 +336,11 @@ c3 = ro.CoverCache(d / "cache3")
 alpha = lib / "Alpha2 (USA).sfc"; alpha.write_bytes(b"x"); (lib / "Alpha2 (USA).png").write_bytes(png())
 ro.cover_worker([R(alpha), R(lib / "Zeta (USA).sfc")], c3, False, q)
 msgs = [q.get_nowait() for _ in range(q.qsize())]
-ck("bulk: progress + done (1 of 2 found)", msgs[-1] == ("cover_bulk_done", 1, 2, False, "")
+ck("bulk: progress + done (1 of 2 found)", msgs[-1][:5] == ("cover_bulk_done", 1, 2, False, "")
    and msgs[0] == ("cover_progress", 1, 2), msgs)
+ck("bulk: lists the game still missing a cover, with the reason",
+   [m[:2] for m in msgs[-1][5]] == [("Super Nintendo", "Zeta (USA).sfc")]
+   and "online lookup is off" in msgs[-1][5][0][2], msgs[-1])
 q = queue.Queue()
 ro.cover_worker([R(lib / f"G{i} (USA).sfc") for i in range(5)], ro.CoverCache(d / "c4"), True, q,
                 fetch=offline)
@@ -285,7 +349,14 @@ ck("bulk: stops at the first offline error", msgs[-1][0] == "cover_bulk_done"
    and msgs[-1][4].startswith("offline") and len(msgs) == 1, msgs)
 ev = threading.Event(); ev.set(); q = queue.Queue()
 ro.cover_worker([R(alpha)], c3, False, q, ev)
-ck("bulk: Stop is honoured", q.get_nowait() == ("cover_bulk_done", 0, 1, True, ""))
+ck("bulk: Stop is honoured", q.get_nowait() == ("cover_bulk_done", 0, 1, True, "", []))
+rep_txt = ro.missing_report([("Super Nintendo", "Zeta (USA).sfc", "no match in libretro-thumbnails"),
+                             ("Nintendo Switch", "Game [0100].nsp", "no free online box art"),
+                             ("Nintendo Switch", "Other [0100].nsz", "no free online box art")])
+ck("missing report: grouped by system, biggest first, Switch flagged as having no source",
+   rep_txt.splitlines()[0].startswith("3 game") and rep_txt.index("Nintendo Switch: 2")
+   < rep_txt.index("Super Nintendo: 1") and "no free online box art" in rep_txt
+   and "Zeta (USA).sfc" in rep_txt, rep_txt)
 
 # --- http_get against a local server (no internet needed) -----------------------------
 import http.server
