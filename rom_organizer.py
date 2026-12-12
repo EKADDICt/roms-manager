@@ -3505,9 +3505,72 @@ def load_config() -> dict:
 # --------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------
-BG, PANEL, ACCENT, ACCENT_DK = "#f3f4f9", "#ffffff", "#4f6bed", "#3d55c4"
-TEXT, MUTED, BORDER = "#1f2430", "#7a8194", "#dfe2ea"
-FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
+FONT = BASE_FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
+
+# ---- themes -------------------------------------------------------------------
+# A theme is one entry here: colours (and optionally fonts) for every part of the window.
+# Missing keys fall back to Classic, so a new theme only needs the colours it changes.
+# "stripe" is the thin colour bar under the title; "fonts" are tried in order.
+THEME_DEFAULT = "Classic"
+THEMES = {
+    "Classic": {
+        "about": "The original light look.",
+        "bg": "#f3f4f9", "panel": "#ffffff", "text": "#1f2430", "muted": "#7a8194",
+        "border": "#dfe2ea", "accent": "#4f6bed", "accent_dk": "#3d55c4", "accent_fg": "#ffffff",
+        "accent_off": "#b8c1f0", "button": "#e8eaf3", "button_hi": "#d9dcec",
+        "button_off": "#eef0f6", "text_off": "#a5abbb", "field": "#ffffff",
+        "select": "#dfe6ff", "select_fg": "#1f2430", "heading": "#eceef6", "heading_hi": "#e0e3ef",
+        "tab": "#e4e7f0", "tab_off": "#eceef4", "odd": "#f8f9fc", "cover_bg": "#eef0f6",
+        "trough": "#e4e7f0", "warn": "#b45309", "bad": "#b91c1c", "good": "#15803d",
+        "stripe": [], "fonts": [], "title_fonts": [],
+    },
+    "PS1 Modern": {
+        "about": "A modern take on the grey 32-bit console era: charcoal panels, "
+                 "crisp light text and the four classic button colours as accents.",
+        "bg": "#17181c", "panel": "#24262c", "text": "#e9eaee", "muted": "#9399a6",
+        "border": "#3a3d46", "accent": "#3d6fd9", "accent_dk": "#2f59b5", "accent_fg": "#ffffff",
+        "accent_off": "#34405e", "button": "#363942", "button_hi": "#454955",
+        "button_off": "#2b2d34", "text_off": "#5f6470", "field": "#1c1d22",
+        "select": "#33476f", "select_fg": "#ffffff", "heading": "#2f3138", "heading_hi": "#3a3d46",
+        "tab": "#2b2d34", "tab_off": "#1f2025", "odd": "#282a31", "cover_bg": "#1c1d22",
+        "trough": "#2f3138", "warn": "#e8b84a", "bad": "#ef6a62", "good": "#4cc38a",
+        # triangle green, circle red, cross blue, square pink: colour only, no symbols
+        "stripe": ["#4cc38a", "#ef6a62", "#3d6fd9", "#e58ac0"],
+        "fonts": ["Bahnschrift", "Segoe UI", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Bahnschrift SemiBold", "Bahnschrift", "Segoe UI Semibold", "DejaVu Sans"],
+    },
+    "Midnight": {
+        "about": "A calm dark theme with a violet accent.",
+        "bg": "#111827", "panel": "#1a2233", "text": "#e5e7eb", "muted": "#94a3b8",
+        "border": "#2b364a", "accent": "#7647e0", "accent_dk": "#6235c9", "accent_off": "#40366a",
+        "button": "#263046", "button_hi": "#323d57", "button_off": "#1e2638",
+        "text_off": "#55607a", "field": "#141b2a", "select": "#3b3170", "select_fg": "#ffffff",
+        "heading": "#222b3e", "heading_hi": "#2b364a", "tab": "#1e2638", "tab_off": "#151c2b",
+        "odd": "#1e2638", "cover_bg": "#141b2a", "trough": "#263046",
+        "warn": "#fbbf24", "bad": "#f87171", "good": "#34d399",
+    },
+}
+
+
+def theme_colors(name: str) -> dict:
+    """Full colour set of a theme: Classic's values for anything the theme leaves out."""
+    t = dict(THEMES[THEME_DEFAULT])
+    t.update(THEMES.get(name, {}))
+    return t
+
+
+def pick_font(candidates, available, default: str = None) -> str:
+    """First installed font of a theme's list (case-insensitive), else the app's default."""
+    have = {f.lower(): f for f in available}
+    for c in candidates or ():
+        if c.lower() in have:
+            return have[c.lower()]
+    return default or FONT
+
+
+_classic = theme_colors(THEME_DEFAULT)
+BG, PANEL, ACCENT, ACCENT_DK = (_classic[k] for k in ("bg", "panel", "accent", "accent_dk"))
+TEXT, MUTED, BORDER = _classic["text"], _classic["muted"], _classic["border"]
 
 APP_ICON_PNG = (  # 64x64 PNG, base64; regenerate with tools/make_icon.py
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAJb0lEQVR42uWbaYxkVRXHf+fe96r3qqK7h54eBlmc"
@@ -3560,6 +3623,37 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
 }
 
 
+def draw_theme_preview(c, t: dict, font: str):
+    """Small mock-up of the window in a theme's colours (title, tabs, list, button)."""
+    c.delete("all")
+    W, H = int(c["width"]), int(c["height"])
+    c.configure(bg=t["bg"])
+    c.create_text(12, 16, text="ROM Organizer", anchor="w", fill=t["text"], font=(font, 12, "bold"))
+    for i, col in enumerate(t.get("stripe") or []):
+        n = len(t["stripe"])
+        c.create_rectangle(12 + (W - 24) * i / n, 30, 12 + (W - 24) * (i + 1) / n - 3, 33,
+                           fill=col, outline="")
+    x = 12
+    for i, name in enumerate(("All", "Nintendo", "Sony", "Sega")):
+        w = 22 + 7 * len(name)
+        c.create_rectangle(x, 40, x + w, 60, fill=t["panel"] if i == 1 else t["tab"], outline="")
+        c.create_text(x + w / 2, 50, text=name, fill=t["text"], font=(font, 8))
+        x += w + 2
+    c.create_rectangle(12, 60, W - 12, H - 36, fill=t["panel"], outline="")
+    rows = (("Game one (USA)", None), ("Game two (Europe)", "select"),
+            ("Game three (Japan)", None), ("Duplicate (USA)", "warn"))
+    for i, (txt, kind) in enumerate(rows):
+        y = 68 + i * 20
+        bg = t["select"] if kind == "select" else (t["odd"] if i % 2 else t["panel"])
+        c.create_rectangle(18, y, W - 18, y + 18, fill=bg, outline="")
+        fg = (t["select_fg"] if kind == "select" else t["warn"] if kind == "warn" else t["text"])
+        c.create_text(24, y + 9, text=txt, anchor="w", fill=fg, font=(font, 9))
+    c.create_rectangle(W - 100, H - 30, W - 12, H - 8, fill=t["accent"], outline="")
+    c.create_text(W - 56, H - 19, text="Organize", fill=t["accent_fg"], font=(font, 9, "bold"))
+    c.create_rectangle(12, H - 30, 90, H - 8, fill=t["button"], outline="")
+    c.create_text(51, H - 19, text="Scan", fill=t["text"], font=(font, 9))
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -3588,6 +3682,7 @@ class App(tk.Tk):
         self._cover_gen, self._cover_job, self._cover_img = 0, None, None
         self._setup_style()
         self._build_ui()
+        self._restyle_widgets()
         self._on_profile_change(initial=True)
         self._on_extract()
         self._on_inplace(initial=True)
@@ -3597,54 +3692,207 @@ class App(tk.Tk):
 
     # ---- styling ----------------------------------------------------------
     def _setup_style(self):
-        self.configure(bg=BG)
         s = ttk.Style(self)
         s.theme_use("clam")
-        s.configure(".", background=BG, foreground=TEXT, font=(FONT, 10))
-        s.configure("TFrame", background=BG)
-        s.configure("Card.TFrame", background=PANEL)
-        s.configure("TLabel", background=BG, foreground=TEXT)
-        s.configure("Card.TLabel", background=PANEL)
-        s.configure("Title.TLabel", font=(FONT, 20, "bold"))
-        s.configure("Muted.TLabel", foreground=MUTED)
-        s.configure("CardMuted.TLabel", background=PANEL, foreground=MUTED)
-        s.configure("Section.TLabel", background=PANEL, font=(FONT, 10, "bold"))
-        for w in ("Checkbutton", "Radiobutton"):
-            s.configure(f"Card.T{w}", background=PANEL)
-            s.map(f"Card.T{w}", background=[("active", PANEL)])
-        s.configure("TEntry", padding=6, fieldbackground="white")
-        s.configure("TCombobox", padding=5, fieldbackground="white")
-        s.configure("TButton", padding=(14, 7), background="#e8eaf3",
-                    borderwidth=0, focusthickness=0)
-        s.map("TButton", background=[("active", "#d9dcec"), ("disabled", "#eef0f6")],
-              foreground=[("disabled", "#a5abbb")])
-        s.configure("Accent.TButton", background=ACCENT, foreground="white",
-                    padding=(20, 8), font=(FONT, 10, "bold"))
-        s.map("Accent.TButton", background=[("active", ACCENT_DK), ("disabled", "#b8c1f0")],
-              foreground=[("disabled", "white")])
-        s.configure("Treeview", background=PANEL, fieldbackground=PANEL,
-                    foreground=TEXT, rowheight=28, borderwidth=0)
-        s.map("Treeview", background=[("selected", "#dfe6ff")],
-              foreground=[("selected", TEXT)])
-        s.configure("Treeview.Heading", background="#eceef6", foreground=TEXT,
-                    relief="flat", padding=(8, 6), font=(FONT, 10, "bold"))
-        s.map("Treeview.Heading", background=[("active", "#e0e3ef")])
-        s.configure("Side.Treeview", rowheight=32)
-        s.configure("Tabs.TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
-        s.configure("Tabs.TNotebook.Tab", padding=(12, 6), font=(FONT, 10),
-                    background="#e4e7f0", foreground=TEXT, borderwidth=0)
-        s.map("Tabs.TNotebook.Tab",
-              background=[("selected", PANEL), ("disabled", "#eceef4"), ("active", "#d9dcec")],
-              foreground=[("disabled", "#a5abbb")],
-              font=[("selected", (FONT, 10, "bold"))])
-        s.configure("TabBody.TFrame", background=PANEL)
-        s.configure("Horizontal.TProgressbar", troughcolor="#e4e7f0",
-                    background=ACCENT, borderwidth=0, thickness=8)
         try:  # crisp text on Windows high-DPI screens
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
+        self.theme = self.cfg.get("theme", THEME_DEFAULT)
+        if self.theme not in THEMES:
+            self.theme = THEME_DEFAULT
+        self._apply_style(self.theme)
+
+    def _apply_style(self, name):
+        """Restyle every widget for a theme. Safe to call again at any time (live switch)."""
+        global BG, PANEL, ACCENT, ACCENT_DK, TEXT, MUTED, BORDER, FONT
+        t = theme_colors(name)
+        try:
+            from tkinter import font as tkfont
+            families = tkfont.families(self)
+        except Exception:
+            families = ()
+        FONT = pick_font(t["fonts"], families, BASE_FONT)
+        title_font = pick_font(t["title_fonts"], families, FONT)
+        BG, PANEL, ACCENT, ACCENT_DK = t["bg"], t["panel"], t["accent"], t["accent_dk"]
+        TEXT, MUTED, BORDER = t["text"], t["muted"], t["border"]
+        self.colors = t
+        self.configure(bg=BG)
+        s = ttk.Style(self)
+        s.configure(".", background=BG, foreground=TEXT, font=(FONT, 10), bordercolor=BORDER,
+                    lightcolor=t["panel"], darkcolor=t["border"], troughcolor=t["trough"],
+                    selectbackground=t["select"], selectforeground=t["select_fg"],
+                    fieldbackground=t["field"], insertcolor=TEXT, arrowcolor=TEXT)
+        s.map(".", foreground=[("disabled", t["text_off"])])
+        s.configure("TFrame", background=BG)
+        s.configure("Card.TFrame", background=PANEL)
+        s.configure("TLabel", background=BG, foreground=TEXT)
+        s.configure("Card.TLabel", background=PANEL, foreground=TEXT)
+        s.configure("Title.TLabel", background=BG, foreground=TEXT, font=(title_font, 20, "bold"))
+        s.configure("Muted.TLabel", background=BG, foreground=MUTED)
+        s.configure("CardMuted.TLabel", background=PANEL, foreground=MUTED)
+        s.configure("Section.TLabel", background=PANEL, foreground=TEXT,
+                    font=(title_font, 10, "bold"))
+        for w in ("Checkbutton", "Radiobutton"):
+            s.configure(f"T{w}", background=BG, foreground=TEXT,
+                        indicatorbackground=t["field"], indicatorforeground=TEXT)
+            s.configure(f"Card.T{w}", background=PANEL, foreground=TEXT,
+                        indicatorbackground=t["field"], indicatorforeground=TEXT)
+            for st in (f"T{w}", f"Card.T{w}"):
+                s.map(st, background=[("active", PANEL if st.startswith("Card") else BG)],
+                      indicatorbackground=[("disabled", t["button_off"]),
+                                           ("pressed", t["button_hi"])],
+                      foreground=[("disabled", t["text_off"])])
+        s.configure("TEntry", padding=6, fieldbackground=t["field"], foreground=TEXT,
+                    insertcolor=TEXT)
+        s.map("TEntry", fieldbackground=[("disabled", t["button_off"])],
+              foreground=[("disabled", t["text_off"])])
+        s.configure("TCombobox", padding=5, fieldbackground=t["field"], foreground=TEXT,
+                    background=t["button"], arrowcolor=TEXT)
+        s.map("TCombobox", fieldbackground=[("readonly", t["field"]), ("disabled", t["button_off"])],
+              foreground=[("readonly", TEXT), ("disabled", t["text_off"])],
+              selectbackground=[("readonly", t["field"])], selectforeground=[("readonly", TEXT)],
+              background=[("active", t["button_hi"])])
+        s.configure("TButton", padding=(14, 7), background=t["button"], foreground=TEXT,
+                    borderwidth=0, focusthickness=0, font=(FONT, 10))
+        s.map("TButton", background=[("active", t["button_hi"]), ("disabled", t["button_off"])],
+              foreground=[("disabled", t["text_off"])])
+        s.configure("TMenubutton", background=t["button"], foreground=TEXT, arrowcolor=TEXT)
+        s.map("TMenubutton", background=[("active", t["button_hi"])])
+        s.configure("Accent.TButton", background=ACCENT, foreground=t["accent_fg"],
+                    padding=(20, 8), font=(FONT, 10, "bold"))
+        s.map("Accent.TButton", background=[("active", ACCENT_DK), ("disabled", t["accent_off"])],
+              foreground=[("disabled", t["accent_fg"])])
+        s.configure("Treeview", background=PANEL, fieldbackground=PANEL,
+                    foreground=TEXT, rowheight=28, borderwidth=0, font=(FONT, 10))
+        s.map("Treeview", background=[("selected", t["select"])],
+              foreground=[("selected", t["select_fg"])])
+        s.configure("Treeview.Heading", background=t["heading"], foreground=TEXT,
+                    relief="flat", padding=(8, 6), font=(FONT, 10, "bold"))
+        s.map("Treeview.Heading", background=[("active", t["heading_hi"])])
+        s.configure("Side.Treeview", rowheight=32)
+        s.configure("Tabs.TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        s.configure("Tabs.TNotebook.Tab", padding=(12, 6), font=(FONT, 10),
+                    background=t["tab"], foreground=TEXT, borderwidth=0)
+        s.map("Tabs.TNotebook.Tab",
+              background=[("selected", PANEL), ("disabled", t["tab_off"]), ("active", t["button_hi"])],
+              foreground=[("disabled", t["text_off"])],
+              font=[("selected", (FONT, 10, "bold"))])
+        s.configure("TabBody.TFrame", background=PANEL)
+        s.configure("Horizontal.TProgressbar", troughcolor=t["trough"],
+                    background=ACCENT, borderwidth=0, thickness=8)
+        for o in ("Vertical", "Horizontal"):
+            s.configure(f"{o}.TScrollbar", background=t["button"], troughcolor=t["trough"],
+                        arrowcolor=TEXT, bordercolor=t["border"])
+            s.map(f"{o}.TScrollbar", background=[("active", t["button_hi"])])
+        s.configure("TPanedwindow", background=BG)
+        s.configure("Sash", sashthickness=6, gripcount=0, background=BG)
+        # classic Tk widgets (menus, list boxes, text) made from now on
+        for pat, val in (("*Menu.background", PANEL), ("*Menu.foreground", TEXT),
+                         ("*Menu.activeBackground", t["select"]),
+                         ("*Menu.activeForeground", t["select_fg"]),
+                         ("*Menu.selectColor", TEXT),
+                         ("*Listbox.background", t["field"]), ("*Listbox.foreground", TEXT),
+                         ("*Listbox.selectBackground", t["select"]),
+                         ("*Listbox.selectForeground", t["select_fg"]),
+                         ("*Text.background", t["field"]), ("*Text.foreground", TEXT),
+                         ("*Text.insertBackground", TEXT),
+                         ("*TCombobox*Listbox.background", t["field"]),
+                         ("*TCombobox*Listbox.foreground", TEXT),
+                         ("*TCombobox*Listbox.selectBackground", t["select"]),
+                         ("*TCombobox*Listbox.selectForeground", t["select_fg"])):
+            self.option_add(pat, val)
+        if getattr(self, "tree", None) is not None:
+            self._restyle_widgets()
+
+    def _restyle_widgets(self):
+        """Colours that live on widgets rather than in ttk styles."""
+        t = self.colors
+        self.tree.tag_configure("odd", background=t["odd"])
+        self.tree.tag_configure("dup", foreground=t["warn"])
+        self.tree.tag_configure("unknown", foreground=t["bad"])
+        self.tree.tag_configure("done", foreground=t["good"])
+        self.cover_box.configure(bg=t["cover_bg"], highlightbackground=BORDER)
+        self.cover_label.configure(bg=t["cover_bg"], fg=MUTED, font=(FONT, 10))
+        for m in (self.menu, self.region_menu, self.type_menu):
+            m.configure(background=PANEL, foreground=TEXT, activebackground=t["select"],
+                        activeforeground=t["select_fg"], selectcolor=TEXT)
+        self._draw_stripe()
+
+    def _draw_stripe(self, _e=None):
+        c = self.stripe
+        c.delete("all")
+        cols = self.colors["stripe"] or []
+        c.configure(bg=BG, height=4 if cols else 0)
+        if not cols:
+            return
+        w = max(c.winfo_width(), 1)
+        for i, col in enumerate(cols):  # equal segments with rounded-looking gaps
+            x0, x1 = w * i / len(cols), w * (i + 1) / len(cols) - 3
+            c.create_rectangle(x0, 0, x1, 4, fill=col, outline="")
+
+    def set_theme(self, name):
+        if name not in THEMES:
+            return
+        self.theme = name
+        self.cfg["theme"] = name
+        self._apply_style(name)
+
+    def open_theme_picker(self):
+        """Scrolling list of themes with a live preview; a click applies the theme."""
+        if getattr(self, "_theme_dlg", None) and self._theme_dlg.winfo_exists():
+            self._theme_dlg.lift()
+            return
+        dlg = self._theme_dlg = tk.Toplevel(self)
+        dlg.title("Themes")
+        dlg.transient(self)
+        dlg.resizable(False, False)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="Pick a theme. It applies right away and is remembered.",
+                  style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w",
+                                             pady=(0, 8))
+        box = tk.Listbox(frm, activestyle="none", font=(FONT, 11), height=8, width=22,
+                         exportselection=False, highlightthickness=0, borderwidth=0)
+        sb = ttk.Scrollbar(frm, orient="vertical", command=box.yview)
+        box.configure(yscrollcommand=sb.set)
+        box.grid(row=1, column=0, sticky="ns")
+        sb.grid(row=1, column=1, sticky="ns", padx=(0, 12))
+        prev = tk.Canvas(frm, width=300, height=190, highlightthickness=0)
+        prev.grid(row=1, column=2, sticky="n")
+        about = tk.StringVar()
+        ttk.Label(frm, textvariable=about, style="Muted.TLabel", wraplength=480).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        names = list(THEMES)
+        for n in names:
+            box.insert("end", n)
+
+        def show(name):
+            draw_theme_preview(prev, theme_colors(name), FONT)
+            about.set(THEMES[name].get("about", ""))
+
+        def pick(_e=None):
+            sel = box.curselection()
+            if not sel:
+                return
+            name = names[sel[0]]
+            self.set_theme(name)
+            dlg.configure(bg=BG)
+            box.configure(background=self.colors["field"], foreground=TEXT,
+                          selectbackground=self.colors["select"],
+                          selectforeground=self.colors["select_fg"])
+            show(name)
+
+        box.bind("<<ListboxSelect>>", pick)
+        i = names.index(self.theme)
+        box.selection_set(i)
+        box.see(i)
+        box.configure(background=self.colors["field"], foreground=TEXT)
+        show(self.theme)
+        ttk.Button(frm, text="Close", command=dlg.destroy).grid(row=3, column=2, sticky="e",
+                                                                pady=(12, 0))
 
     # ---- layout -----------------------------------------------------------
     def _build_ui(self):
@@ -3656,6 +3904,10 @@ class App(tk.Tk):
         ttk.Label(head, text="ROM Organizer", style="Title.TLabel").pack(side="left")
         ttk.Label(head, text="One App 4 All",
                   style="Muted.TLabel").pack(side="left", padx=14, pady=(8, 0))
+        ttk.Button(head, text="Theme...", command=self.open_theme_picker).pack(side="right")
+        self.stripe = tk.Canvas(outer, height=4, highlightthickness=0, bg=BG)
+        self.stripe.pack(fill="x", pady=(8, 0))
+        self.stripe.bind("<Configure>", self._draw_stripe)
 
         # folders card
         card = ttk.Frame(outer, style="Card.TFrame", padding=14)
@@ -3791,10 +4043,6 @@ class App(tk.Tk):
         hs.grid(row=1, column=0, sticky="ew")
         wrap.rowconfigure(0, weight=1)
         wrap.columnconfigure(0, weight=1)
-        self.tree.tag_configure("odd", background="#f8f9fc")
-        self.tree.tag_configure("dup", foreground="#b45309")
-        self.tree.tag_configure("unknown", foreground="#b91c1c")
-        self.tree.tag_configure("done", foreground="#15803d")
         self.detail_var = tk.StringVar()
         ttk.Label(main, textvariable=self.detail_var, style="CardMuted.TLabel").pack(
             fill="x", pady=(8, 0))
@@ -3938,11 +4186,11 @@ class App(tk.Tk):
                   wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(2, 8))
         ttk.Label(cov, textvariable=self.cover_title_var, style="Section.TLabel",
                   wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(8, 0))
-        self.cover_box = tk.Frame(cov, width=self.COVER_W, height=120, bg="#eef0f6",
+        self.cover_box = tk.Frame(cov, width=self.COVER_W, height=120, bg=self.colors["cover_bg"],
                                   highlightthickness=1, highlightbackground=BORDER)
         self.cover_box.pack(side="top", fill="both", expand=True)
         self.cover_box.pack_propagate(False)
-        self.cover_label = tk.Label(self.cover_box, bg="#eef0f6", fg=MUTED, font=(FONT, 10),
+        self.cover_label = tk.Label(self.cover_box, bg=self.colors["cover_bg"], fg=MUTED, font=(FONT, 10),
                                     text="Select a game", wraplength=self.COVER_W - 20)
         self.cover_label.pack(fill="both", expand=True)
         self._cover_path, self._cover_size, self._resize_job = None, None, None
@@ -5483,7 +5731,7 @@ class App(tk.Tk):
                "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
                "covers_online": self.covers_online_var.get(),
                "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types),
-               "tab": self.cfg.get("tab", TAB_ALL)}
+               "tab": self.cfg.get("tab", TAB_ALL), "theme": self.theme}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):

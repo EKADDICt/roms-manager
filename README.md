@@ -97,6 +97,13 @@ shows its game count; tabs with no games are greyed out. The sidebar, search, fi
 and the Switch buttons work inside the current tab, and the app reopens on the tab you used last.
 **Organize and Export CSV use the current tab only.** Use **All** to organize everything at once.
 
+**Themes.** **Theme...** at the top right opens a scrolling list of themes with a live preview.
+A click applies the theme right away, and the app remembers it. The themes are **Classic** (the
+original light look), **PS1 Modern** (a modern take on the grey 32-bit console era: charcoal
+panels with green, red, blue and pink accents) and **Midnight** (dark, violet accent). To add a
+theme, add one entry to `THEMES` in `rom_organizer.py`. Any colour you leave out comes from
+Classic, and `tests/test_themes.py` checks that text stays readable.
+
 **Filters.** The **Show: Region / Type** menus above the list hide or show games right away.
 - **Region:** USA, Europe, Japan, World, Asia, Korea, Brazil, Other, Unknown. A
   "USA, Europe" game stays visible while either of those is on.
@@ -190,7 +197,7 @@ the app.**
 ## Settings and files it creates
 | Path | What |
 |---|---|
-| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, nsz options, keys path, NxFileViewer path, online covers on/off |
+| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, online covers on/off |
 | `~/.rom_organizer_undo.json` | The last organize, for **Undo last** |
 | `~/.rom_organizer_covers/` | Saved covers (PNG, at most 512 px), `index.json` (where each cover came from, recent misses), `lists/` (libretro name lists, kept 30 days) |
 
