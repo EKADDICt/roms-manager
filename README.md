@@ -25,8 +25,13 @@ Compress NSP/XCI to NSZ/XCZ and back, verify, and show info, using
 - Keys: your own `prod.keys` / `keys.txt` dumped from your Switch (Lockpick_RCM). Pick the file
   or folder, or leave it in `~/.switch/` or `~/.config/nsz/` where nsz looks by itself.
   Info works without keys; compress, decompress and verify need them.
-- Options: output folder (empty = next to each file), level 1-22 (default 18), block mode,
-  verify after compressing (on), overwrite, delete originals after success (off, asks first).
+- Compression (Switch NSZ... > Compression), all remembered: level 1-22 with Fast (3) /
+  Balanced (12) / Default (18) / Max (22) buttons and a note on speed vs size; mode Auto
+  (nsz's default: solid NSZ, block XCZ) / Solid (smallest) / Block (faster, random access)
+  with block size 16 KB-4 GB (default 1 MB); threads (0 = auto); long distance (`-L`);
+  keep everything (`-K`, bit-identical, verify becomes the full `-V`).
+- Other options: output folder (empty = next to each file), verify after compressing (on),
+  overwrite, delete originals after success (off, asks first).
 - Progress per file in the status bar; Stop kills nsz and removes the half-written file.
   Errors (missing keys, failed verification...) are listed with a hint at the end.
 - .nsz / .xcz are now recognised as Nintendo Switch when scanning; NSP/XCI/NSZ/XCZ are also

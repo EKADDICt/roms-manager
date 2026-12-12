@@ -1832,6 +1832,34 @@ def nsz_applies(path: Path, action: str) -> bool:
     return ext in SWITCH_EXT
 
 
+NSZ_LEVEL_PRESETS = (  # (label, level) shown as buttons; nsz accepts 1-22
+    ("Fast", 3), ("Balanced", 12), ("Default", 18), ("Max", 22))
+NSZ_MODES = {"auto": "Auto (solid NSZ, block XCZ)", "solid": "Solid (smallest)",
+             "block": "Block (faster, random access)"}
+NSZ_BLOCK_SIZES = {e: (f"{2 ** e // 1024} KB" if e < 20 else
+                       f"{2 ** (e - 20)} MB" if e < 30 else f"{2 ** (e - 30)} GB")
+                   for e in range(14, 33)}  # nsz -s: 2^x bytes, 14..32, default 20 (1 MB)
+
+
+def nsz_mode(opts: dict) -> str:
+    """auto / solid / block. Older settings only had a 'block' checkbox."""
+    mode = opts.get("mode")
+    if mode in NSZ_MODES:
+        return mode
+    return "block" if opts.get("block") else "auto"
+
+
+def nsz_level_note(level: int) -> str:
+    """One line on what a compression level means for speed and size."""
+    if level <= 5:
+        return "Fast: compresses quickly, files a bit bigger."
+    if level <= 14:
+        return "Balanced: good speed, close to the default size."
+    if level <= 18:
+        return "nsz's default: good size, moderate speed."
+    return "Max: smallest files, much slower and uses more RAM (more with Long distance)."
+
+
 def nsz_args(action: str, path: Path, opts: dict) -> list:
     """nsz command-line arguments (without the program) for one file."""
     flags, _verb = NSZ_ACTIONS[action]
@@ -1839,15 +1867,23 @@ def nsz_args(action: str, path: Path, opts: dict) -> list:
     if opts.get("keys"):
         args += ["--keys", str(opts["keys"])]
     if action == "compress":
-        args += ["-l", str(int(opts.get("level", 18)))]
-        if opts.get("block"):
+        args += ["-l", str(max(1, min(22, int(opts.get("level", 18)))))]
+        mode = nsz_mode(opts)
+        if mode == "block":
             args.append("-B")
+        elif mode == "solid":
+            args.append("-S")
+        bs = int(opts.get("block_size", 20) or 20)
+        if mode != "solid" and bs != 20:  # block size only matters for block compression
+            args += ["-s", str(max(14, min(32, bs)))]
         if opts.get("long"):
             args.append("-L")
+        if opts.get("keep"):
+            args.append("-K")
         if opts.get("verify", True):
-            # nsz re-reads what it wrote and checks every NCA hash (-V turns into -Q
-            # during compression anyway, with a warning, unless --keep is used)
-            args.append("-Q")
+            # nsz re-reads what it wrote and checks every NCA hash. Full -V needs --keep
+            # during compression (nsz turns it into -Q otherwise, with a warning)
+            args.append("-V" if opts.get("keep") else "-Q")
         if opts.get("threads"):
             args += ["-t", str(int(opts["threads"]))]
     if action in ("compress", "decompress"):
@@ -3122,9 +3158,14 @@ class App(tk.Tk):
 
     # ---- Nintendo Switch: NSZ / XCZ (nsz) ----------------------------------
     def _nsz_opts(self) -> dict:
-        o = {"nsz_path": "", "keys": "", "out_dir": "", "level": 18, "block": False,
+        o = {"nsz_path": "", "keys": "", "out_dir": "", "level": 18, "mode": "auto",
+             "block_size": 20, "long": False, "threads": 0, "keep": False,
              "verify": True, "overwrite": False, "delete_source": False}
-        o.update(self.cfg.get("nsz", {}))
+        saved = dict(self.cfg.get("nsz", {}))
+        if "mode" not in saved and "block" in saved:  # settings from before the mode menu
+            saved["mode"] = "block" if saved["block"] else "auto"
+        saved.pop("block", None)
+        o.update(saved)
         return o
 
     def _switch_targets(self, action=None):
@@ -3161,7 +3202,7 @@ class App(tk.Tk):
         v = {k: tk.StringVar(value=str(opts[k])) for k in ("nsz_path", "keys", "out_dir")}
         level = tk.IntVar(value=int(opts["level"]))
         flags = {k: tk.BooleanVar(value=bool(opts[k]))
-                 for k in ("block", "verify", "overwrite", "delete_source")}
+                 for k in ("long", "keep", "verify", "overwrite", "delete_source")}
         status = {k: tk.StringVar() for k in ("nsz", "keys", "files")}
 
         def update(*_a):
@@ -3214,20 +3255,75 @@ class App(tk.Tk):
             dlg.destroy(), self.install_nsz()))
         install.grid(row=2, column=2, padx=(8, 0))
 
+        # -- compression settings (what nsz offers: level, solid/block, block size,
+        #    long distance, threads, keep)
+        comp = ttk.LabelFrame(frm, text="Compression", padding=10)
+        comp.grid(row=r, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        comp.columnconfigure(1, weight=1)
+        ttk.Label(comp, text="Level").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        lrow = ttk.Frame(comp)
+        lrow.grid(row=0, column=1, sticky="w")
+        ttk.Spinbox(lrow, from_=1, to=22, textvariable=level, width=4).pack(side="left")
+        for name, lv in NSZ_LEVEL_PRESETS:
+            ttk.Button(lrow, text=f"{name} ({lv})", command=lambda lv=lv: level.set(lv)
+                       ).pack(side="left", padx=(8, 0))
+        level_note = tk.StringVar()
+        ttk.Label(comp, textvariable=level_note, style="Muted.TLabel").grid(
+            row=1, column=1, sticky="w", pady=(2, 6))
+
+        def on_level(*_a):
+            try:
+                level_note.set(f"Level {int(level.get())}: "
+                               + nsz_level_note(max(1, min(22, int(level.get())))))
+            except (tk.TclError, ValueError):
+                level_note.set("Pick a level from 1 to 22.")
+        level.trace_add("write", on_level)
+        on_level()
+
+        ttk.Label(comp, text="Mode").grid(row=2, column=0, sticky="w", padx=(0, 10))
+        mrow = ttk.Frame(comp)
+        mrow.grid(row=2, column=1, sticky="w")
+        mode_var = tk.StringVar(value=NSZ_MODES[nsz_mode(opts)])
+        mode_box = ttk.Combobox(mrow, textvariable=mode_var, values=list(NSZ_MODES.values()),
+                                state="readonly", width=30)
+        mode_box.pack(side="left")
+        ttk.Label(mrow, text="Block size").pack(side="left", padx=(14, 6))
+        bs_var = tk.StringVar(value=NSZ_BLOCK_SIZES.get(int(opts.get("block_size") or 20), "1 MB"))
+        bs_box = ttk.Combobox(mrow, textvariable=bs_var, values=list(NSZ_BLOCK_SIZES.values()),
+                              state="readonly", width=8)
+        bs_box.pack(side="left")
+
+        def on_mode(*_a):
+            bs_box.configure(state="disabled" if mode_var.get() == NSZ_MODES["solid"]
+                             else "readonly")
+        mode_var.trace_add("write", on_mode)
+        on_mode()
+
+        ttk.Label(comp, text="Threads").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=(6, 0))
+        trow = ttk.Frame(comp)
+        trow.grid(row=3, column=1, sticky="w", pady=(6, 0))
+        threads = tk.IntVar(value=int(opts.get("threads") or 0))
+        ttk.Spinbox(trow, from_=0, to=max(64, os.cpu_count() or 1), textvariable=threads,
+                    width=4).pack(side="left")
+        ttk.Label(trow, text="0 = auto (all cores for block, 3 for solid)",
+                  style="Muted.TLabel").pack(side="left", padx=(8, 0))
+        crow = ttk.Frame(comp)
+        crow.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        for key, text in (("long", "Long distance (smaller, more RAM)"),
+                          ("keep", "Keep everything (bit-identical, full verify)")):
+            ttk.Checkbutton(crow, text=text, variable=flags[key]).pack(side="left", padx=(0, 14))
+        ttk.Label(comp, text="Solid gives the smallest NSZ. Block is a bit bigger but uses all "
+                  "cores and can be read without decompressing; nsz uses it for XCZ by default.",
+                  style="Muted.TLabel", wraplength=540).grid(row=5, column=0, columnspan=2,
+                                                             sticky="w", pady=(6, 0))
+        r += 1
+
         opt = ttk.Frame(frm)
-        opt.grid(row=r, column=0, columnspan=3, sticky="w", pady=(12, 0))
-        ttk.Label(opt, text="Level").pack(side="left")
-        ttk.Spinbox(opt, from_=1, to=22, textvariable=level, width=4).pack(side="left", padx=(6, 18))
-        for key, text in (("block", "Block mode for NSZ (XCZ always)"),
-                          ("verify", "Verify after compressing"),
+        opt.grid(row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        for key, text in (("verify", "Verify after compressing"),
                           ("overwrite", "Overwrite existing"),
                           ("delete_source", "Delete originals after success")):
             ttk.Checkbutton(opt, text=text, variable=flags[key]).pack(side="left", padx=(0, 14))
-        r += 1
-        ttk.Label(frm, text="Level 18 is nsz's default; 22 is smallest but much slower. Block mode "
-                  "allows random access and multi-threading at a slightly bigger size.",
-                  style="Muted.TLabel", wraplength=560).grid(row=r, column=0, columnspan=3,
-                                                             sticky="w", pady=(4, 0))
         r += 1
         ttk.Label(frm, textvariable=status["files"]).grid(row=r, column=0, columnspan=3,
                                                           sticky="w", pady=(12, 0))
@@ -3239,8 +3335,15 @@ class App(tk.Tk):
                 lvl = max(1, min(22, int(level.get())))
             except (tk.TclError, ValueError):
                 lvl = 18
+            try:
+                thr = max(0, int(threads.get()))
+            except (tk.TclError, ValueError):
+                thr = 0
+            mode = next((k for k, t in NSZ_MODES.items() if t == mode_var.get()), "auto")
+            bs = next((e for e, t in NSZ_BLOCK_SIZES.items() if t == bs_var.get()), 20)
             new = {k: var.get().strip() for k, var in v.items()}
-            new.update({k: var.get() for k, var in flags.items()}, level=lvl)
+            new.update({k: var.get() for k, var in flags.items()}, level=lvl, mode=mode,
+                       block_size=bs, threads=thr)
             self.cfg["nsz"] = new
             self._save_config()
             dlg.destroy()

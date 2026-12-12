@@ -172,5 +172,22 @@ if real:
 else:
     print("SKIP real nsz checks (pip install nsz to run them)")
 
+# compression options (level presets, solid/block, block size, long, threads, keep)
+A = lambda o: ro.nsz_args("compress", Path("g.nsp"), o)
+ck("level clamped to 1..22", A({"level": 40})[A({"level": 40}).index("-l")+1] == "22")
+ck("auto mode: neither -B nor -S", "-B" not in A({}) and "-S" not in A({}))
+ck("solid mode -> -S, no block size", "-S" in A({"mode": "solid", "block_size": 16}) and "-s" not in A({"mode": "solid", "block_size": 16}))
+a = A({"mode": "block", "block_size": 22})
+ck("block mode + size -> -B -s 22", "-B" in a and a[a.index("-s")+1] == "22", a)
+ck("default block size not passed", "-s" not in A({"mode": "block", "block_size": 20}))
+ck("old 'block' setting still means block", "-B" in A({"block": True}))
+ck("long -> -L, threads -> -t", "-L" in A({"long": True}) and A({"threads": 6})[A({"threads": 6}).index("-t")+1] == "6")
+ck("threads 0 = auto (no -t)", "-t" not in A({"threads": 0}))
+a = A({"keep": True})
+ck("keep -> -K and full verify -V", "-K" in a and "-V" in a and "-Q" not in a, a)
+ck("decompress ignores compression options", not {"-l", "-B", "-S", "-L", "-K"} & set(ro.nsz_args("decompress", Path("g.nsz"), {"mode": "block", "long": True, "keep": True})))
+ck("level notes", "default" in ro.nsz_level_note(18) and "Max" in ro.nsz_level_note(22) and "Fast" in ro.nsz_level_note(1))
+ck("block sizes 16 KB..4 GB", ro.NSZ_BLOCK_SIZES[14] == "16 KB" and ro.NSZ_BLOCK_SIZES[20] == "1 MB" and ro.NSZ_BLOCK_SIZES[32] == "4 GB")
+
 shutil.rmtree(d, ignore_errors=True)
 print("FAILURES:", f)
