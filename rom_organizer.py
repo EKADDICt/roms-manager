@@ -327,6 +327,46 @@ JB_LAYOUTS = {
         "Megaduck": (["megaduck", "duck"], "MEGADUCK"),
     }},
 }
+ANALOGUE_SYSTEMS = (set(POCKET_PLATFORMS) | {"TurboGrafx-16", "TurboGrafx-CD"}
+                    | {sys_ for prof in (PROFILE_MEGASG, PROFILE_NTMINI, PROFILE_SUPERNT)
+                       for sys_ in JB_LAYOUTS[prof]["folders"]})
+# ---- maker tabs ----------------------------------------------------------------
+# One tab per maker across the top of the window. "Analogue" is a hardware maker with no
+# games of its own: its tab lists the games its devices (Pocket, Duo, Super Nt, Mega Sg,
+# Nt mini Noir) can play. Makers without a tab of their own share "Other".
+TAB_ALL, TAB_ANALOGUE, TAB_OTHER = "All", "Analogue", "Other"
+MAKER_TABS = ["Nintendo", "Sony", "Sega", "Atari", "NEC", "SNK", "Commodore", "Arcade"]
+TABS = [TAB_ALL, "Nintendo", "Sony", "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
+        "Commodore", "Arcade", TAB_OTHER]
+TAB_TIPS = {TAB_ALL: "every game", TAB_ANALOGUE: "games Analogue devices can play",
+            TAB_OTHER: "Bandai, Coleco, Mattel, Vectrex and other makers, plus unidentified files"}
+
+
+def tab_of(system: str) -> str:
+    """Maker tab a system belongs to ('Super Nintendo' -> 'Nintendo', 'Vectrex' -> 'Other')."""
+    mk = maker_of(system)
+    return mk if mk in MAKER_TABS else TAB_OTHER
+
+
+def in_tab(system: str, tab: str) -> bool:
+    if tab == TAB_ALL:
+        return True
+    if tab == TAB_ANALOGUE:
+        return system in ANALOGUE_SYSTEMS
+    return tab_of(system) == tab
+
+
+def tab_counts(systems) -> Counter:
+    """Games per tab for an iterable of system names (one entry per game)."""
+    c = Counter()
+    for system in systems:
+        c[TAB_ALL] += 1
+        c[tab_of(system)] += 1
+        if system in ANALOGUE_SYSTEMS:
+            c[TAB_ANALOGUE] += 1
+    return c
+
+
 # BIOS files (inside /BIOS on the card) that the Nt mini Noir cores require
 NTMINI_BIOS = {
     "Game Boy": ["dmgbios.bin"], "Game Boy Color": ["gbcbios.bin"],
@@ -3537,6 +3577,9 @@ class App(tk.Tk):
         self.busy = False
         self.cancel = threading.Event()  # set by the Stop button
         self.system_filter = None
+        self.tab = self.cfg.get("tab", TAB_ALL)  # maker tab the user last picked
+        if self.tab not in TABS:
+            self.tab = TAB_ALL
         self.sort_col, self.sort_rev = "name", False
         self._search_job = None
         self._last_mode = "move"
@@ -3587,6 +3630,14 @@ class App(tk.Tk):
                     relief="flat", padding=(8, 6), font=(FONT, 10, "bold"))
         s.map("Treeview.Heading", background=[("active", "#e0e3ef")])
         s.configure("Side.Treeview", rowheight=32)
+        s.configure("Tabs.TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        s.configure("Tabs.TNotebook.Tab", padding=(12, 6), font=(FONT, 10),
+                    background="#e4e7f0", foreground=TEXT, borderwidth=0)
+        s.map("Tabs.TNotebook.Tab",
+              background=[("selected", PANEL), ("disabled", "#eceef4"), ("active", "#d9dcec")],
+              foreground=[("disabled", "#a5abbb")],
+              font=[("selected", (FONT, 10, "bold"))])
+        s.configure("TabBody.TFrame", background=PANEL)
         s.configure("Horizontal.TProgressbar", troughcolor="#e4e7f0",
                     background=ACCENT, borderwidth=0, thickness=8)
         try:  # crisp text on Windows high-DPI screens
@@ -3665,12 +3716,24 @@ class App(tk.Tk):
         self.src_var.trace_add("write", lambda *a: self.inplace_var.get() and self._schedule_refresh())
         self.dst_var.trace_add("write", lambda *a: self._schedule_refresh())
 
+        # maker tabs: the tabs only pick what the list below shows; the list itself is shared
+        self.tabs = ttk.Notebook(outer, style="Tabs.TNotebook")
+        self.tabs.pack(fill="x")
+        self._tab_frames = {}
+        for name in TABS:
+            fr = ttk.Frame(self.tabs, style="TabBody.TFrame", height=4)
+            self.tabs.add(fr, text=name)
+            self._tab_frames[name] = fr
+        self.tabs.select(self._tab_frames[self.tab])
+        self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_change)
+
         # main area
         paned = ttk.PanedWindow(outer, orient="horizontal")
         paned.pack(fill="both", expand=True)
 
         side = ttk.Frame(paned, style="Card.TFrame", padding=(10, 10, 4, 10))
-        ttk.Label(side, text="Systems", style="Section.TLabel").pack(anchor="w", padx=6, pady=(0, 6))
+        self.side_title = ttk.Label(side, text="Systems", style="Section.TLabel")
+        self.side_title.pack(anchor="w", padx=6, pady=(0, 6))
         self.side = ttk.Treeview(side, show="tree", selectmode="browse", style="Side.Treeview")
         self.side.pack(fill="both", expand=True)
         self.side.bind("<<TreeviewSelect>>", self._on_side_select)
@@ -3710,6 +3773,7 @@ class App(tk.Tk):
         self.compress_btn.pack(side="left", padx=(16, 0))
         self.nsz_btn = ttk.Button(bar, text="Switch NSZ...", command=self.open_switch_tools)
         self.nsz_btn.pack(side="left", padx=(8, 0))
+        self._switch_btns = (self.compress_btn, self.nsz_btn)
         self.count_var = tk.StringVar()
         ttk.Label(fbar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
 
@@ -4448,7 +4512,8 @@ class App(tk.Tk):
         dest_root = self._dest_path()
         query = self.search_var.get().strip().lower()
         rows = [r for r in self.roms
-                if self._in_filter(r.system) and self._visible_by_filters(r)
+                if in_tab(r.system, self.tab) and self._in_filter(r.system)
+                and self._visible_by_filters(r)
                 and (not query or query in r.path.name.lower()
                      or (r.pkg and query in " ".join((r.pkg.get("title", ""), r.pkg.get(
                          "title_id", ""), r.pkg.get("content_id", ""))).lower()))]
@@ -4508,7 +4573,8 @@ class App(tk.Tk):
             arrow = (" v" if self.sort_rev else " ^") if cid == self.sort_col else ""
             self.tree.heading(cid, text=title + arrow)
         total = sum(r.size for r in rows)
-        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        hidden = sum(1 for r in self.roms
+                     if in_tab(r.system, self.tab) and not self._visible_by_filters(r))
         self.count_var.set((f"{len(rows):,} shown  -  {human(total)}"
                             + (f"  ({hidden:,} hidden by filters)" if hidden else ""))
                            if self.roms else "")
@@ -4535,6 +4601,8 @@ class App(tk.Tk):
         hidden = self.hidden_regions if which == "region" else self.hidden_types
         counts = Counter()
         for r in self.roms:
+            if not in_tab(r.system, self.tab):
+                continue
             if which == "region":
                 counts.update(region_buckets(r.region))
             else:
@@ -4567,9 +4635,54 @@ class App(tk.Tk):
         f = self.system_filter
         return not f or (maker_of(system) == f[1:] if f.startswith("@") else system == f)
 
-    def _update_sidebar(self):
+    def _update_tabs(self):
+        """Game counts in the tab labels; tabs without games are greyed out."""
+        counts = tab_counts(r.system for r in self.roms if self._visible_by_filters(r))
+        # after a new scan, go back to the tab the user picked last if it has games now
+        want = self.cfg.get("tab", TAB_ALL)
+        if self.roms and self.tab != want and counts[want]:
+            self._select_tab(want)
+        elif self.roms and self.tab != TAB_ALL and not counts[self.tab]:
+            self._select_tab(TAB_ALL)
+        for name, fr in self._tab_frames.items():
+            if not self.roms:
+                self.tabs.tab(fr, text=name, state="normal")
+                continue
+            empty = name != TAB_ALL and not counts[name]
+            self.tabs.tab(fr, text=f"{name}  ({counts[name]:,})",
+                          state="disabled" if empty and name != self.tab else "normal")
+
+    def _select_tab(self, name):
+        self.tab = name
+        self.system_filter = None
+        self.tabs.select(self._tab_frames[name])
+
+    def _on_tab_change(self, _e=None):
+        try:
+            name = self.tabs.tab(self.tabs.select(), "text").split("  (")[0]
+        except tk.TclError:
+            return
+        if name not in TABS:
+            return
+        for b in self._switch_btns:  # Switch tools only where Switch games can be listed
+            b.state(["!disabled"] if name in (TAB_ALL, "Nintendo") else ["disabled"])
+        if name == self.tab and getattr(self, "_tabs_ready", False):
+            return
+        self._tabs_ready = True
+        if name != self.tab:
+            self.tab = name
+            self.cfg["tab"] = name
+            self.system_filter = None
+        self._update_tabs()
+        self._update_sidebar(tabs=False)
+        self.refresh()
+
+    def _update_sidebar(self, tabs=True):
         self._update_ps_row()
-        counts = Counter(r.system for r in self.roms if self._visible_by_filters(r))
+        if tabs:
+            self._update_tabs()
+        counts = Counter(r.system for r in self.roms
+                         if in_tab(r.system, self.tab) and self._visible_by_filters(r))
         makers = defaultdict(list)
         for name in counts:
             makers[maker_of(name)].append(name)
@@ -4577,15 +4690,22 @@ class App(tk.Tk):
         if f and not (f[1:] in makers if f.startswith("@") else f in counts):
             self.system_filter = f = None
         self.side.delete(*self.side.get_children())
-        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({sum(counts.values()):,})")
+        self.side_title.config(text="Systems" if self.tab == TAB_ALL else f"{self.tab} systems")
+        everything = ("All ROMs" if self.tab == TAB_ALL else f"All {self.tab}")
+        self.side.insert("", "end", iid="__all__", text=f"{everything}   ({sum(counts.values()):,})")
+        flat = len(makers) == 1 and self.tab in MAKER_TABS  # one maker: no maker level needed
         for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
-            total = sum(counts[n] for n in makers[mk])
-            label = "Unknown" if mk == "_Unknown" else mk
-            self.side.insert("", "end", iid="mk:" + mk, text=f"{label}   ({total:,})", open=True)
+            parent = ""
+            if not flat:
+                total = sum(counts[n] for n in makers[mk])
+                label = "Unknown" if mk == "_Unknown" else mk
+                parent = "mk:" + mk
+                self.side.insert("", "end", iid=parent, text=f"{label}   ({total:,})", open=True)
             for name in sorted(makers[mk], key=str.lower):
-                self.side.insert("mk:" + mk, "end", iid="sys:" + name,
+                self.side.insert(parent, "end", iid="sys:" + name,
                                  text=f"{name}   ({counts[name]:,})")
-        if not f:
+        if not f or (f.startswith("@") and not self.side.exists("mk:" + f[1:])):
+            self.system_filter = None
             self.side.selection_set("__all__")
         else:
             self.side.selection_set("mk:" + f[1:] if f.startswith("@") else "sys:" + f)
@@ -4825,9 +4945,14 @@ class App(tk.Tk):
 
         mode = self.mode_var.get()
         msg = f"{mode.capitalize()} {len(plan):,} {scope} ROM(s) into:\n{dest}\n"
-        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        hidden = sum(1 for r in self.roms
+                     if in_tab(r.system, self.tab) and not self._visible_by_filters(r))
         if hidden and scope == "listed":
             msg += f"\n{hidden:,} ROM(s) hidden by the region / type filters are left as they are.\n"
+        others = sum(1 for r in self.roms if not in_tab(r.system, self.tab))
+        if others and scope == "listed":
+            msg += (f"\nOnly the {self.tab} tab is organized: {others:,} ROM(s) on other tabs "
+                    "are left as they are (use the All tab for everything).\n")
         unknown = sum(1 for r, *_ in plan if r.system == "Unknown")
         if unknown:
             msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
@@ -5357,7 +5482,8 @@ class App(tk.Tk):
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
                "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
                "covers_online": self.covers_online_var.get(),
-               "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types)}
+               "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types),
+               "tab": self.cfg.get("tab", TAB_ALL)}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):
