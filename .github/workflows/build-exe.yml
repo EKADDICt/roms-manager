@@ -6,6 +6,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Publish a release with this version, e.g. 0.1 (tag v0.1 on the chosen branch). Leave empty for a plain build."
+        required: false
+        default: ""
 
 permissions:
   contents: write  # only used to attach the zip to a release when a v* tag is pushed
@@ -14,6 +19,9 @@ jobs:
   windows-exe:
     runs-on: windows-latest  # x64 runner: the build is Windows x64
     timeout-minutes: 30
+    env:
+      # set for a pushed v* tag, or for a manual run with a version (Actions > Run workflow)
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || (inputs.version && format('v{0}', inputs.version)) || '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -63,7 +71,7 @@ jobs:
         shell: pwsh
         run: |
           # release tags get e.g. ROMsManager-v0.1-win-x64.zip; other builds ROMsManager-win-x64.zip
-          $tag = if ("${{ github.ref_type }}" -eq "tag") { "-${{ github.ref_name }}" } else { "" }
+          $tag = if ($env:RELEASE_TAG) { "-$($env:RELEASE_TAG)" } else { "" }
           $zip = "dist/ROMsManager$tag-win-x64.zip"
           Compress-Archive -Path dist/ROMsManager -DestinationPath $zip
           $lines = foreach ($f in @("dist/ROMsManager/ROMsManager.exe", $zip)) {
@@ -73,7 +81,7 @@ jobs:
           Copy-Item dist/SHA256SUMS.txt dist/ROMsManager/
           Get-Content dist/SHA256SUMS.txt
           "zip=$zip" >> $env:GITHUB_OUTPUT
-          $notes = ".github/release-notes/${{ github.ref_name }}.md"
+          $notes = ".github/release-notes/$($env:RELEASE_TAG).md"
           if (-not (Test-Path $notes)) {
             $notes = "dist/release-notes.md"
             "Windows x64 build. Extract the zip and run ROMsManager.exe; check it against SHA256SUMS.txt." | Set-Content $notes
@@ -91,13 +99,16 @@ jobs:
           path: dist/ROMsManager/
           if-no-files-found: error
 
-      - name: Publish the release (v* tags; v0.x are pre-releases)
-        if: startsWith(github.ref, 'refs/tags/v')
+      # a manual run creates the tag on the commit it built if the tag doesn't exist yet
+      - name: Publish the release (v* tags or manual runs with a version; v0.x are pre-releases)
+        if: startsWith(env.RELEASE_TAG, 'v')
         uses: softprops/action-gh-release@v3
         with:
-          name: ROMs Manager ${{ github.ref_name }} (Windows x64)
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.sha }}
+          name: ROMs Manager ${{ env.RELEASE_TAG }} (Windows x64)
           body_path: ${{ steps.pack.outputs.notes }}
-          prerelease: ${{ startsWith(github.ref_name, 'v0.') }}
+          prerelease: ${{ startsWith(env.RELEASE_TAG, 'v0.') }}
           files: |
             ${{ steps.pack.outputs.zip }}
             dist/SHA256SUMS.txt
