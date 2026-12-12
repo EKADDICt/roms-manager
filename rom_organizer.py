@@ -44,6 +44,9 @@ What it does
         System/            System/Region/            System/A-Z/
   * Keeps multi-file discs (.cue + .bin tracks, .gdi) together
   * Remembers your last operation so you can UNDO it
+  * Shows a cover for the selected game: your own image, one next to the ROM,
+    the icon in a PS4/PS5 .pkg, or (opt-in) box art from libretro-thumbnails,
+    saved once on disk so it works offline afterwards
   * Opens Switch files (NSP/NSZ/XCI/XCZ) in NxFileViewer to browse their
     contents (right-click > Switch: view contents). NxFileViewer is a separate
     GPL-3.0 Windows app you download yourself; it is launched, not bundled.
@@ -72,6 +75,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "ROM Organizer"
+APP_VERSION = "0.1.0"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
 
@@ -1342,6 +1346,64 @@ def rom_release_type(rom) -> str:
     return release_type(rom.path.stem)
 
 
+# ---- list filters: region and type --------------------------------------
+FILTER_REGIONS = ["USA", "Europe", "Japan", "World", "Asia", "Korea", "Brazil", "Other", "Unknown"]
+_REGION_BUCKET = {
+    "USA": "USA", "Canada": "USA", "Europe": "Europe", "Germany": "Europe", "France": "Europe",
+    "Spain": "Europe", "Italy": "Europe", "Netherlands": "Europe", "Sweden": "Europe",
+    "UK": "Europe", "Scandinavia": "Europe", "Japan": "Japan", "World": "World",
+    "Asia": "Asia", "China": "Asia", "Hong Kong": "Asia", "Taiwan": "Asia",
+    "Korea": "Korea", "Brazil": "Brazil", "Unknown": "Unknown", "": "Unknown",
+}
+FILTER_TYPES = ["Games", "Updates", "DLC", "Demos", "Betas & Prototypes", "Hacks & Translations",
+                "Homebrew", "Unlicensed", "Apps & other"]
+_SWITCH_TID = re.compile(r"\[(0100[0-9A-F]{12})\]", re.I)
+
+
+def region_buckets(region: str) -> set:
+    """Filter buckets of a region text: 'USA/Europe' -> {'USA', 'Europe'}, 'Australia' -> {'Other'}."""
+    parts = [p.strip() for p in (region or "Unknown").split("/")]
+    return {_REGION_BUCKET.get(p, "Other") for p in parts} or {"Unknown"}
+
+
+def switch_kind(name: str) -> str:
+    """Game / Update / DLC of a Switch file from its [TitleID] or [UPD] / [DLC] tags."""
+    tags = " ".join(re.findall(r"[\(\[]([^\)\]]*)[\)\]]", name)).lower()
+    if re.search(r"\b(upd|update|patch)\b", tags):
+        return "Updates"
+    if re.search(r"\b(dlc|addon|add-on)\b", tags):
+        return "DLC"
+    m = _SWITCH_TID.search(name)
+    if m:
+        tail = m.group(1).upper()[-3:]
+        if tail == "800":
+            return "Updates"
+        if tail != "000":
+            return "DLC"
+    return "Games"
+
+
+def rom_type(rom) -> str:
+    """Type shown by the Type filter (one of FILTER_TYPES)."""
+    info = getattr(rom, "pkg", None)
+    if info and info.get("kind"):
+        return {"Game": "Games", "Update": "Updates", "DLC": "DLC"}.get(info["kind"],
+                                                                        "Apps & other")
+    if rom.path.suffix.lower() in (".nsp", ".nsz", ".xci", ".xcz"):
+        kind = switch_kind(rom.path.name)
+        if kind != "Games":
+            return kind
+    rt = release_type(rom.path.stem)
+    return "Games" if rt == "Official" else rt
+
+
+def passes_filters(rom, hidden_regions=(), hidden_types=()) -> bool:
+    """True when the ROM isn't hidden: some region of it is shown, and its type is shown."""
+    if hidden_regions and not (region_buckets(rom.region) - set(hidden_regions)):
+        return False
+    return not (hidden_types and rom_type(rom) in hidden_types)
+
+
 def name_prefix(rom: Rom, n: int = 3) -> str:
     t = re.sub(r"[^A-Za-z0-9]", "", sort_name(rom))[:n]
     return (t[:1].upper() + t[1:].lower()) or "_"
@@ -2435,6 +2497,964 @@ def switch_files(paths) -> list:
     return [Path(p) for p in paths if Path(p).suffix.lower() in NXFV_EXT]
 
 
+# --------------------------------------------------------------------------
+# Game covers
+# Sources, in order: a cover you set yourself, an image next to the ROM
+# (same name, or in a covers / boxart folder), the icon stored in the clear in
+# a PS4 / PS5 .pkg (icon0.png), then - only if you turn it on - an online
+# lookup in libretro-thumbnails (the free box-art set RetroArch uses).
+# Every cover is saved once in COVERS_DIR, so the app works offline after that.
+# No cover art ships with the app.
+# --------------------------------------------------------------------------
+COVERS_DIR = Path.home() / ".rom_organizer_covers"
+COVER_MAX = 512                      # longest side of a cached cover, in pixels
+COVER_TIMEOUT = 8                    # seconds per online request
+COVER_MAX_BYTES = 8 << 20            # ignore anything bigger than this
+COVER_MISS_DAYS = 14                 # don't ask online again for a miss before this
+COVER_LIST_DAYS = 30                 # how long a downloaded list of box-art names is used
+COVER_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+COVER_DIRS = ("covers", "cover", "boxart", "boxarts", "Named_Boxarts", "box", "images",
+              "media/covers", "media/boxart", "media/box2dfront")
+LIBRETRO_RAW = "https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Boxarts/{name}.png"
+LIBRETRO_SITE = "https://thumbnails.libretro.com/{system}/Named_Boxarts/{name}.png"
+LIBRETRO_TREE = "https://api.github.com/repos/libretro-thumbnails/{repo}/git/trees/{sha}"
+LIBRETRO_SITE_DIR = "https://thumbnails.libretro.com/{system}/Named_Boxarts/"
+COVER_MATCH_VERSION = 2              # bump when matching improves: older misses are retried
+COVER_FUZZY_MIN = 0.86               # closest-title score needed to use a listed name
+LIBRETRO_URL = "https://github.com/libretro-thumbnails/libretro-thumbnails"
+# our system name -> libretro playlist name(s) (one GitHub repo each)
+LIBRETRO_SYSTEMS = {
+    "Atari 2600": ["Atari - 2600"], "Atari 5200": ["Atari - 5200"],
+    "Atari 7800": ["Atari - 7800"], "Atari Jaguar": ["Atari - Jaguar"],
+    "Atari Lynx": ["Atari - Lynx"], "ColecoVision": ["Coleco - ColecoVision"],
+    "Commodore 64": ["Commodore - 64"], "Commodore Amiga": ["Commodore - Amiga"],
+    "Fairchild Channel F": ["Fairchild - Channel F"],
+    "Famicom Disk System": ["Nintendo - Family Computer Disk System"],
+    "Game Boy": ["Nintendo - Game Boy"], "Game Boy Color": ["Nintendo - Game Boy Color"],
+    "Game Boy Advance": ["Nintendo - Game Boy Advance"],
+    "Intellivision": ["Mattel - Intellivision"],
+    "Neo Geo Pocket": ["SNK - Neo Geo Pocket"],
+    "Neo Geo Pocket Color": ["SNK - Neo Geo Pocket Color"],
+    "Nintendo 3DS": ["Nintendo - Nintendo 3DS"], "Nintendo 64": ["Nintendo - Nintendo 64"],
+    "Nintendo 64DD": ["Nintendo - Nintendo 64DD"], "Nintendo DS": ["Nintendo - Nintendo DS"],
+    "Nintendo GameCube & Wii": ["Nintendo - GameCube", "Nintendo - Wii"],
+    "Nintendo NES": ["Nintendo - Nintendo Entertainment System"],
+    "Pokemon Mini": ["Nintendo - Pokemon Mini"],
+    "Sega 32X": ["Sega - 32X"], "Sega CD": ["Sega - Mega-CD - Sega CD"],
+    "Sega Dreamcast": ["Sega - Dreamcast"], "Sega Game Gear": ["Sega - Game Gear"],
+    "Sega Genesis": ["Sega - Mega Drive - Genesis"],
+    "Sega Master System": ["Sega - Master System - Mark III"],
+    "Sega SG-1000": ["Sega - SG-1000"], "Sega Saturn": ["Sega - Saturn"],
+    "Sony PS Vita": ["Sony - PlayStation Vita"], "Sony PSP": ["Sony - PlayStation Portable"],
+    "Sony PlayStation": ["Sony - PlayStation"], "Sony PlayStation 2": ["Sony - PlayStation 2"],
+    "Sony PlayStation 3": ["Sony - PlayStation 3"],
+    "Super Nintendo": ["Nintendo - Super Nintendo Entertainment System"],
+    "TurboGrafx-16": ["NEC - PC Engine - TurboGrafx 16"],
+    "TurboGrafx-CD": ["NEC - PC Engine CD - TurboGrafx-CD"],
+    "Vectrex": ["GCE - Vectrex"], "Virtual Boy": ["Nintendo - Virtual Boy"],
+    "Watara Supervision": ["Watara - Supervision"],
+    "WonderSwan": ["Bandai - WonderSwan"], "WonderSwan Color": ["Bandai - WonderSwan Color"],
+}
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PKG_ICON_ID = 0x1200                # icon0.png in a PS4 / PS5 package
+_GOODTOOLS_REGIONS = {"U": "USA", "E": "Europe", "J": "Japan", "W": "World",
+                      "UE": "USA, Europe", "JU": "Japan, USA", "JUE": "Japan, USA, Europe",
+                      "F": "France", "G": "Germany", "S": "Spain", "I": "Italy",
+                      "K": "Korea", "A": "Australia", "B": "Brazil"}
+_REGION_PREF = ("USA", "World", "Europe", "Japan")
+
+
+class CoverOffline(Exception):
+    """The online lookup can't reach the server (no network, timeout ...)."""
+
+
+def image_kind(data: bytes) -> str:
+    """'png', 'jpeg', 'gif', 'bmp', 'webp' or '' from the first bytes."""
+    if data[:8] == _PNG_MAGIC:
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:2] == b"BM":
+        return "bmp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return ""
+
+
+def _pil():
+    """Pillow's Image module, or None (covers then need to be PNG or GIF)."""
+    try:
+        from PIL import Image  # bundled in the .exe
+        return Image
+    except Exception:
+        return None
+
+
+def normalize_cover(data: bytes, max_side: int = COVER_MAX):
+    """Image bytes -> (bytes, ext) ready for the cache, or (None, why).
+
+    With Pillow: any common format, shrunk to max_side and saved as PNG.
+    Without it: PNG and GIF are kept as they are (Tk shows those)."""
+    kind = image_kind(data)
+    if not kind:
+        return None, "not an image (PNG, JPG, GIF, BMP or WebP)"
+    Image = _pil()
+    if Image is None:
+        if kind in ("png", "gif"):
+            return data, "." + kind
+        return None, f"{kind.upper()} covers need Pillow (pip install pillow)"
+    try:
+        import io
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA" if "transparency" in im.info or im.mode in ("LA", "P")
+                            else "RGB")
+        im.thumbnail((max_side, max_side))
+        out = io.BytesIO()
+        im.save(out, "PNG", optimize=True)
+        return out.getvalue(), ".png"
+    except Exception as e:
+        return None, f"couldn't read the image ({e.__class__.__name__})"
+
+
+def libretro_name(name: str) -> str:
+    """libretro-thumbnails file name: &*/:`<>?\\| become _."""
+    return re.sub(r'[&*/:`<>?\\|"]', "_", name)
+
+
+def _split_tags(stem: str):
+    """'Title (USA) (Rev 1) [!]' -> ('Title', ['USA', 'Rev 1'])."""
+    stem = re.sub(r"\s*\[[^\]]*\]", "", stem).strip()
+    m = re.search(r"\s*\(", stem)
+    title = stem[:m.start()].strip() if m else stem
+    return title, re.findall(r"\(([^)]*)\)", stem)
+
+
+def _the_variants(title: str) -> list:
+    """'The Legend of Zelda - X' <-> 'Legend of Zelda, The - X' (No-Intro style)."""
+    out = [title]
+    head, sep, rest = title.partition(" - ")
+    if head.lower().startswith("the "):
+        out.append(f"{head[4:]}, The" + sep + rest)
+    elif head.lower().endswith(", the"):
+        out.append("The " + head[:-5] + sep + rest)
+    return out
+
+
+def cover_title(rom) -> str:
+    """The name used to look a game up: the .pkg title when there is one, else the file name."""
+    if rom.pkg and rom.pkg.get("title"):
+        return rom.pkg["title"]
+    return rom.path.stem if rom.path.suffix else rom.path.name
+
+
+def cover_names(stem: str, region: str = "") -> list:
+    """Box-art names to try for a file name, best first (No-Intro naming)."""
+    names = [stem]
+    title, tags = _split_tags(stem)
+    tags = [_GOODTOOLS_REGIONS.get(t, t) for t in tags]
+    if tags:
+        names.append(f"{title} ({tags[0]})")
+        names.append(f"{title} " + " ".join(f"({t})" for t in tags))
+    regions = []
+    if region and region not in ("Unknown", "Other"):
+        regions.append(region)
+    regions += [r for r in _REGION_PREF if r not in regions]
+    for t in _the_variants(title):
+        if not tags:
+            names += [f"{t} ({r})" for r in regions[:3]]
+        names.append(t)
+    seen, out = set(), []
+    for n in names:
+        n = re.sub(r"\s+", " ", n).strip()
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out[:8]
+
+
+_REGION_WORDS = {"usa", "us", "europe", "eu", "eur", "japan", "jp", "jpn", "world", "pal",
+                 "ntsc", "en", "fr", "de", "es", "it", "rev", "v1", "v10", "v11", "proto", "beta"}
+_ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8",
+          "ix": "9", "x": "10", "xi": "11", "xii": "12", "xiii": "13"}
+
+
+def _title_words(name: str) -> list:
+    """Words of a game's title for matching: tags, accents, punctuation, 'The', '&' and
+    roman numerals normalised. 'Legend of Zelda, The - A Link...' == 'The Legend of Zelda: A Link...'"""
+    import unicodedata
+    title, tags = _split_tags(name)
+    scene = not tags and re.search(r"[_.]", title) and " " not in title.strip()
+    if scene:
+        title = re.sub(r"[_.]+", " ", title)          # scene style: Super_Mario_World_USA
+    title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode()
+    title = title.lower().replace("&", " and ")
+    title = re.sub(r",\s*the\b", " ", title)
+    words = re.findall(r"[a-z0-9]+", title)
+    if words and words[0] == "the":
+        words = words[1:]
+    words = [_ROMAN.get(w, w) for w in words]
+    if scene:  # 'Super_Mario_World_USA_SNES': drop trailing platform words, one region word
+        while len(words) > 1 and words[-1] in ("snes", "nes", "gba", "gb", "gbc", "n64", "nds",
+                                               "md", "sms", "gen", "psx", "ps1", "ps2", "psp"):
+            words.pop()
+        if len(words) > 1 and words[-1] in _REGION_WORDS:
+            words.pop()
+    return words
+
+
+def _base_key(name: str) -> str:
+    return "".join(_title_words(name))
+
+
+def title_score(a: str, b: str) -> float:
+    """0..1 similarity of two game names (titles only)."""
+    import difflib
+    ka, kb = _base_key(a), _base_key(b)
+    if not ka or not kb:
+        return 0.0
+    if ka == kb:
+        return 1.0
+    wa, wb = set(_title_words(a)), set(_title_words(b))
+    jac = len(wa & wb) / len(wa | wb) if wa | wb else 0.0
+    score = max(difflib.SequenceMatcher(None, ka, kb).ratio(), jac)
+    if {w for w in wa if w.isdigit()} != {w for w in wb if w.isdigit()}:
+        score *= 0.5  # 'Final Fantasy 2' is a different game from 'Final Fantasy 3'
+    return score
+
+
+def _region_rank(name: str, region: str = "") -> int:
+    tags = " ".join(_split_tags(name)[1])
+    pref = ([region] if region and region not in ("Unknown", "Other") else []) + list(_REGION_PREF)
+    for i, r in enumerate(pref):
+        if r in tags:
+            return i
+    return len(pref)
+
+
+def rank_listed(names: list, query: str, region: str = "", limit: int = 30) -> list:
+    """Listed box-art names closest to query -> [(score, name)], best first."""
+    if not _base_key(query):
+        return []
+    want = _base_key(query)
+    out = []
+    for n in names:
+        k = _base_key(n)
+        if not k:
+            continue
+        # cheap filter before the slower ratio: share a word or a prefix
+        if k != want and not (set(_title_words(n)) & set(_title_words(query))) \
+                and k[:4] != want[:4]:
+            continue
+        out.append((round(title_score(query, n), 3), n))
+    out.sort(key=lambda t: (-t[0], _region_rank(t[1], region), len(t[1])))
+    return out[:limit]
+
+
+def best_listed(names: list, stem: str, region: str = ""):
+    """Closest box-art name from a list of available names, or None. Same title ignoring
+    tags, punctuation, accents and 'The' first (your region preferred), else a close one."""
+    ranked = rank_listed(names, stem, region, limit=50)
+    if not ranked or ranked[0][0] < COVER_FUZZY_MIN:
+        return None
+    return ranked[0][1]
+
+
+def http_get(url: str, timeout: float = COVER_TIMEOUT):
+    """Bytes of url, None for 404/410, raises CoverOffline when the server can't be reached."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME.replace(' ', '')}/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(COVER_MAX_BYTES + 1)
+            return None if len(data) > COVER_MAX_BYTES else data
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return None
+        raise CoverOffline(f"HTTP {e.code}")
+    except Exception as e:  # URLError, timeout, SSL, connection reset ...
+        raise CoverOffline(str(getattr(e, "reason", e)) or e.__class__.__name__)
+
+
+def read_pkg_icon(path: Path):
+    """icon0.png stored in the clear in a PS4 / PS5 package, or None."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            h = _read_at(f, 0, 0x80)
+            base = 0
+            if h[:4] == PKG_MAGIC_FIH and len(h) >= 0x60:
+                base = int.from_bytes(h[0x58:0x60], "little")
+                if not 0 < base < size:
+                    return None
+                h = _read_at(f, base, 0x80)
+            if len(h) < 0x80 or h[:4] != PKG_MAGIC_CNT:
+                return None
+            count, table = min(_be(h, 0x10, 4), _PKG_MAX_ENTRIES), _be(h, 0x18, 4)
+            raw = _read_at(f, base + table, count * 32) if table else b""
+            for i in range(len(raw) // 32):
+                e = raw[i * 32:(i + 1) * 32]
+                if _be(e, 0, 4) != _PKG_ICON_ID or _be(e, 8, 4) & _PKG_ENC:
+                    continue
+                off, length = _be(e, 16, 4), _be(e, 20, 4)
+                if 0 < length <= COVER_MAX_BYTES and base + off + length <= size:
+                    data = _read_at(f, base + off, length)
+                    return data if image_kind(data) else None
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
+# ---- Nintendo Switch: icon + title from the game's Control NCA ----------------
+# NSP / NSZ (PFS0) and XCI / XCZ (HFS0 'secure' partition). nsz never compresses
+# the small Control NCA, so the same code reads .nsz / .xcz without decompressing
+# anything. The NCA is decrypted in memory with the user's own prod.keys; only the
+# icon (a JPEG) is ever written to disk, in the cover cache.
+SWITCH_ICON_LANGS = ("AmericanEnglish", "BritishEnglish", "CanadianFrench", "French", "German",
+                     "LatinAmericanSpanish", "Spanish", "Italian", "Dutch", "Portuguese",
+                     "BrazilianPortuguese", "Russian", "Japanese", "Korean",
+                     "TraditionalChinese", "SimplifiedChinese")
+NACP_LANGS = ("AmericanEnglish", "BritishEnglish", "Japanese", "French", "German",
+              "LatinAmericanSpanish", "Spanish", "Italian", "Dutch", "CanadianFrench",
+              "Portuguese", "Russian", "Korean", "TraditionalChinese", "SimplifiedChinese",
+              "BrazilianPortuguese")
+_NCA_CONTROL = 2
+_SW_MAX_ENTRIES = 4096
+
+
+class SwitchIconError(Exception):
+    """Why a Switch file's icon couldn't be read (shown in the cover panel)."""
+
+
+def _aes():
+    try:
+        from Crypto.Cipher import AES  # pycryptodome, installed with nsz (bundled in the .exe)
+        return AES
+    except Exception:
+        try:
+            from Cryptodome.Cipher import AES
+            return AES
+        except Exception:
+            raise SwitchIconError("Switch icons need nsz installed (pip install nsz)")
+
+
+def load_switch_keys(path) -> dict:
+    """prod.keys / keys.txt -> {name: bytes}."""
+    keys = {}
+    try:
+        for line in Path(path).read_text("utf-8", "replace").splitlines():
+            m = re.match(r"\s*([a-z0-9_]+)\s*=\s*([0-9a-f]+)\s*$", line, re.I)
+            if m and len(m.group(2)) % 2 == 0:
+                keys[m.group(1).lower()] = bytes.fromhex(m.group(2))
+    except (OSError, ValueError):
+        pass
+    return keys
+
+
+def _ecb_dec(key: bytes, data: bytes) -> bytes:
+    return _aes().new(key, _aes().MODE_ECB).decrypt(data)
+
+
+def _derived_key(keys: dict, name: str, gen: int):
+    """key_area_key_<kind>_XX or titlekek_XX: from prod.keys, or derived from master_key_XX
+    and the *_source keys the same way nsz / hactool do."""
+    direct = keys.get(f"{name}_{gen:02x}")
+    if direct and len(direct) == 16:
+        return direct
+    master = keys.get(f"master_key_{gen:02x}")
+    if not master:
+        return None
+    try:
+        if name == "titlekek":
+            return _ecb_dec(master, keys["titlekek_source"])
+        kek = _ecb_dec(master, keys["aes_kek_generation_source"])
+        src_kek = _ecb_dec(kek, keys[name + "_source"])
+        return _ecb_dec(src_kek, keys["aes_key_generation_source"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _xts_decrypt(key: bytes, data: bytes, sector: int = 0, sector_size: int = 0x200) -> bytes:
+    """AES-128-XTS with Nintendo's tweak (sector number stored big-endian)."""
+    AES = _aes()
+    k1 = AES.new(key[:16], AES.MODE_ECB)
+    k2 = AES.new(key[16:32], AES.MODE_ECB)
+    out = bytearray()
+    for s in range(0, len(data), sector_size):
+        t = int.from_bytes(k2.encrypt(sector.to_bytes(16, "big")), "little")
+        chunk = data[s:s + sector_size]
+        for b in range(0, len(chunk), 16):
+            tb = t.to_bytes(16, "little")
+            blk = bytes(x ^ y for x, y in zip(chunk[b:b + 16], tb))
+            out += bytes(x ^ y for x, y in zip(k1.decrypt(blk), tb))
+            t <<= 1
+            if t >> 128:
+                t = (t & ((1 << 128) - 1)) ^ 0x87
+        sector += 1
+    return bytes(out)
+
+
+def _ctr_read(f, key: bytes, ctr_hi: bytes, base: int, off: int, n: int) -> bytes:
+    """Read n bytes at NCA offset `off` (file position base + off), AES-CTR decrypted."""
+    AES = _aes()
+    start = off & ~0xF
+    f.seek(base + start)
+    data = f.read(n + (off - start))
+    iv = ctr_hi + (start >> 4).to_bytes(8, "big")
+    plain = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=iv).decrypt(data)
+    return plain[off - start:off - start + n]
+
+
+def _pfs0_entries(f, base: int) -> dict:
+    """PFS0 at file offset base -> {name: (absolute offset, size)}."""
+    f.seek(base)
+    h = f.read(16)
+    if h[:4] != b"PFS0":
+        return {}
+    count, strsz = int.from_bytes(h[4:8], "little"), int.from_bytes(h[8:12], "little")
+    if count > _SW_MAX_ENTRIES or strsz > 1 << 20:
+        return {}
+    table = f.read(count * 0x18)
+    strings = f.read(strsz)
+    data = base + 16 + count * 0x18 + strsz
+    out = {}
+    for i in range(count):
+        e = table[i * 0x18:(i + 1) * 0x18]
+        off, size = int.from_bytes(e[0:8], "little"), int.from_bytes(e[8:16], "little")
+        no = int.from_bytes(e[16:20], "little")
+        name = strings[no:strings.find(b"\0", no)].decode("utf-8", "replace")
+        out[name] = (data + off, size)
+    return out
+
+
+def _hfs0_entries(f, base: int) -> dict:
+    f.seek(base)
+    h = f.read(16)
+    if h[:4] != b"HFS0":
+        return {}
+    count, strsz = int.from_bytes(h[4:8], "little"), int.from_bytes(h[8:12], "little")
+    if count > _SW_MAX_ENTRIES or strsz > 1 << 20:
+        return {}
+    table = f.read(count * 0x40)
+    strings = f.read(strsz)
+    data = base + 16 + count * 0x40 + strsz
+    out = {}
+    for i in range(count):
+        e = table[i * 0x40:(i + 1) * 0x40]
+        off, size = int.from_bytes(e[0:8], "little"), int.from_bytes(e[8:16], "little")
+        no = int.from_bytes(e[16:20], "little")
+        name = strings[no:strings.find(b"\0", no)].decode("utf-8", "replace")
+        out[name] = (data + off, size)
+    return out
+
+
+def switch_container(f) -> dict:
+    """{name: (offset, size)} of the files in an NSP/NSZ, or of an XCI/XCZ's secure partition."""
+    f.seek(0)
+    head = f.read(0x200)
+    if head[:4] == b"PFS0":
+        return _pfs0_entries(f, 0)
+    for start in (0, 0x1000):  # some XCI dumps carry a 0x1000-byte key area in front
+        f.seek(start + 0x100)
+        h = f.read(0x40)
+        if h[:4] == b"HEAD":
+            root = start + int.from_bytes(h[0x30:0x38], "little")
+            parts = _hfs0_entries(f, root)
+            if "secure" in parts:
+                return _hfs0_entries(f, parts["secure"][0])
+    return {}
+
+
+def _ticket_titlekey(f, off: int, size: int):
+    """Encrypted common title key of a .tik (None for personalised tickets)."""
+    f.seek(off)
+    t = f.read(min(size, 0x400))
+    sig = int.from_bytes(t[0:4], "little")
+    pad = {0x10000: 0x23C, 0x10001: 0x13C, 0x10002: 0x7C, 0x10003: 0x23C,
+           0x10004: 0x13C, 0x10005: 0x7C}.get(sig)
+    if pad is None or len(t) < pad + 0x180:
+        return None
+    body = t[4 + pad:]
+    if body[0x141] != 0:  # title key type: 0 common, 1 personalised (RSA, console-bound)
+        return None
+    return body[0x40:0x50]
+
+
+def read_switch_control(path: Path, keys_path) -> dict:
+    """Icon and title of a Switch NSP/NSZ/XCI/XCZ -> {"icon": jpeg bytes, "title": str,
+    "publisher": str, "lang": str}. Raises SwitchIconError with a readable reason."""
+    if not keys_path:
+        raise SwitchIconError("needs your prod.keys (set it in Switch NSZ... settings)")
+    keys = load_switch_keys(keys_path)
+    hk = keys.get("header_key")
+    if not hk or len(hk) != 32:
+        raise SwitchIconError(f"header_key missing from {Path(keys_path).name}")
+    AES = _aes()
+    try:
+        with open(path, "rb") as f:
+            files = switch_container(f)
+            if not files:
+                raise SwitchIconError("not a readable NSP / NSZ / XCI / XCZ")
+            tickets = {n[:-4].lower(): v for n, v in files.items() if n.lower().endswith(".tik")}
+            control = None
+            for name, (off, size) in files.items():
+                if not name.lower().endswith(".nca") or name.lower().endswith(".cnmt.nca") \
+                        or size < 0xC00:
+                    continue
+                f.seek(off)
+                hdr = _xts_decrypt(hk, f.read(0xC00))
+                if hdr[0x200:0x204] not in (b"NCA3", b"NCA2"):
+                    raise SwitchIconError("couldn't decrypt the file with your header_key")
+                if hdr[0x205] == _NCA_CONTROL:
+                    control = (off, size, hdr)
+                    break
+            if not control:
+                raise SwitchIconError("no Control NCA in this file (DLC or a broken dump?)")
+            off, size, hdr = control
+            gen = max(hdr[0x206], hdr[0x220])
+            gen = gen - 1 if gen > 0 else 0
+            rights = hdr[0x230:0x240]
+            if any(rights):
+                tik = tickets.get(rights.hex())
+                if not tik:
+                    raise SwitchIconError("title key ticket (.tik) missing from the file")
+                enc = _ticket_titlekey(f, *tik)
+                kek = _derived_key(keys, "titlekek", gen)
+                if enc is None:
+                    raise SwitchIconError("personalised ticket: the title key can't be read")
+                if not kek:
+                    raise SwitchIconError(f"master_key_{gen:02x} missing from your keys "
+                                          "(update prod.keys)")
+                key = _ecb_dec(kek, enc)
+            else:
+                kind = ("key_area_key_application", "key_area_key_ocean",
+                        "key_area_key_system")[min(hdr[0x207], 2)]
+                kak = _derived_key(keys, kind, gen)
+                if not kak:
+                    raise SwitchIconError(f"master_key_{gen:02x} missing from your keys "
+                                          "(update prod.keys)")
+                key = _ecb_dec(kak, hdr[0x300:0x340])[0x20:0x30]
+            # section 0 of a Control NCA: RomFS (IVFC), AES-CTR
+            fsh = hdr[0x400:0x600]
+            if fsh[0x3] != 0 or fsh[0x4] != 3 or fsh[0x8:0xC] != b"IVFC":
+                raise SwitchIconError("unexpected Control NCA layout")
+            sec_start = int.from_bytes(hdr[0x240:0x244], "little") * 0x200
+            romfs = sec_start + int.from_bytes(fsh[0x18 + 5 * 0x18:0x20 + 5 * 0x18], "little")
+            ctr_hi = fsh[0x140:0x148][::-1]
+            rd = lambda o, n: _ctr_read(f, key, ctr_hi, off, o, n)
+            rh = rd(romfs, 0x50)
+            q = [int.from_bytes(rh[i:i + 8], "little") for i in range(0, 0x50, 8)]
+            if q[0] != 0x50:
+                raise SwitchIconError("couldn't decrypt the icon (wrong keys?)")
+            meta_off, meta_size, data_off = q[7], q[8], q[9]
+            if meta_size > 1 << 20:
+                raise SwitchIconError("unexpected Control NCA layout")
+            meta = rd(romfs + meta_off, meta_size)
+            found, pos = {}, 0
+            while pos + 0x20 <= len(meta):
+                d_off = int.from_bytes(meta[pos + 8:pos + 16], "little")
+                d_size = int.from_bytes(meta[pos + 16:pos + 24], "little")
+                n_len = int.from_bytes(meta[pos + 28:pos + 32], "little")
+                name = meta[pos + 32:pos + 32 + n_len].decode("utf-8", "replace")
+                found[name] = (d_off, d_size)
+                pos += 0x20 + ((n_len + 3) & ~3)
+            out = {"icon": None, "title": "", "publisher": "", "lang": ""}
+            for lang in SWITCH_ICON_LANGS:
+                ent = found.get(f"icon_{lang}.dat")
+                if ent and 0 < ent[1] <= COVER_MAX_BYTES:
+                    data = rd(romfs + data_off + ent[0], ent[1])
+                    if image_kind(data):
+                        out["icon"], out["lang"] = data, lang
+                        break
+            nacp = found.get("control.nacp")
+            if nacp and nacp[1] >= 0x3000:
+                raw = rd(romfs + data_off + nacp[0], 0x3000)
+                for i in range(16):
+                    name = raw[i * 0x300:i * 0x300 + 0x200].split(b"\0", 1)[0]
+                    if name:
+                        out["title"] = name.decode("utf-8", "replace").strip()
+                        out["publisher"] = raw[i * 0x300 + 0x200:i * 0x300 + 0x300] \
+                            .split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+                        break
+            if not out["icon"]:
+                raise SwitchIconError("no icon inside the file")
+            return out
+    except SwitchIconError:
+        raise
+    except (OSError, ValueError, IndexError, KeyError) as e:
+        raise SwitchIconError(f"couldn't read the file ({e.__class__.__name__})")
+
+
+
+def local_cover_file(path: Path):
+    """An image next to the ROM with the same name, or in a covers / boxart folder."""
+    stem = path.stem if path.suffix else path.name
+    dirs = [path.parent] + [path.parent / d for d in COVER_DIRS]
+    for d in dirs:
+        for ext in COVER_IMG_EXT:
+            for name in (stem + ext, stem + ext.upper()):
+                p = d / name
+                if p.is_file():
+                    return p
+    return None
+
+
+class CoverCache:
+    """Covers on disk: <root>/<key>.png plus index.json (where each came from, and
+    online misses so they aren't asked for again every time)."""
+
+    def __init__(self, root: Path = None):
+        self.root = Path(root) if root else COVERS_DIR
+        self.lock = threading.Lock()
+        self._index = None
+
+    # -- index --------------------------------------------------------------
+    def _load(self) -> dict:
+        if self._index is None:
+            try:
+                self._index = json.loads((self.root / "index.json").read_text("utf-8"))
+                if not isinstance(self._index, dict):
+                    self._index = {}
+            except (OSError, ValueError):
+                self._index = {}
+        return self._index
+
+    def _save(self):
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            tmp = self.root / "index.json.tmp"
+            tmp.write_text(json.dumps(self._index, indent=0), "utf-8")
+            os.replace(tmp, self.root / "index.json")
+        except OSError:
+            pass
+
+    def entry(self, key: str) -> dict:
+        with self.lock:
+            return dict(self._load().get(key) or {})
+
+    def _set(self, key, value):
+        with self.lock:
+            idx = self._load()
+            if value is None:
+                idx.pop(key, None)
+            else:
+                idx[key] = value
+            self._save()
+
+    # -- keys / files -------------------------------------------------------
+    @staticmethod
+    def key(rom) -> str:
+        """Stable across moves and renames by this app: the .pkg title ID, else system +
+        file name (without extension)."""
+        if rom.pkg and (rom.pkg.get("title_id") or rom.pkg.get("content_id")):
+            raw = "pkg|" + (rom.pkg.get("content_id") or rom.pkg["title_id"])
+        else:
+            stem = rom.path.stem if rom.path.suffix else rom.path.name
+            raw = f"{rom.system}|{stem.lower()}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+    def path(self, key: str):
+        for ext in (".png", ".gif"):
+            p = self.root / (key + ext)
+            if p.is_file():
+                return p
+        return None
+
+    def store(self, key: str, data: bytes, source: str, extra: dict = None):
+        """Save image bytes as this key's cover. Returns (path, "") or (None, why)."""
+        blob, ext = normalize_cover(data)
+        if blob is None:
+            return None, ext
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            for old in (".png", ".gif"):
+                (self.root / (key + old)).unlink(missing_ok=True)
+            p = self.root / (key + ext)
+            p.write_bytes(blob)
+        except OSError as e:
+            return None, f"couldn't save the cover: {e}"
+        self._set(key, dict(extra or {}, source=source, time=int(__import__("time").time())))
+        return p, ""
+
+    def remove(self, key: str):
+        """Forget a cover; automatic lookups skip this game until you ask again."""
+        for ext in (".png", ".gif"):
+            try:
+                (self.root / (key + ext)).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._set(key, {"source": "removed"})
+
+    def note_miss(self, key: str, why: str = ""):
+        self._set(key, {"source": "miss", "time": int(__import__("time").time()),
+                        "v": COVER_MATCH_VERSION, "why": why})
+
+    def recent_miss(self, key: str) -> bool:
+        e = self.entry(key)
+        if e.get("source") == "removed":
+            return True
+        return (e.get("source") == "miss" and e.get("v") == COVER_MATCH_VERSION
+                and __import__("time").time() - e.get("time", 0) < COVER_MISS_DAYS * 86400)
+
+    # -- box-art name lists (cached) -----------------------------------------
+    def listing(self, system: str, fetch=http_get):
+        """Names in libretro-thumbnails for a libretro system ('Nintendo - Game Boy'),
+        cached for COVER_LIST_DAYS. Read from the GitHub API, else from the directory page
+        of thumbnails.libretro.com. Returns [] when neither can be read (an empty answer
+        is cached only when a server really said the folder is empty / missing)."""
+        import time
+        from urllib.parse import quote, unquote
+        f = self.root / "lists" / (re.sub(r"[^\w.-]", "_", system.replace(" ", "_")) + ".json")
+        try:
+            data = json.loads(f.read_text("utf-8"))
+            if time.time() - data.get("time", 0) < COVER_LIST_DAYS * 86400:
+                return data.get("names", [])
+        except (OSError, ValueError, AttributeError):
+            pass
+        names, answered = [], False
+        repo = system.replace(" ", "_")
+        try:  # GitHub trees API (60 requests / hour without an account)
+            top = fetch(LIBRETRO_TREE.format(repo=repo, sha="master"))
+            answered = True
+            sha = None
+            for t in (json.loads(top).get("tree", []) if top else []):
+                if t.get("path") == "Named_Boxarts" and t.get("type") == "tree":
+                    sha = t.get("sha")
+            sub = fetch(LIBRETRO_TREE.format(repo=repo, sha=sha)) if sha else None
+            for t in (json.loads(sub).get("tree", []) if sub else []):
+                p = t.get("path", "")
+                if t.get("type") == "blob" and p.lower().endswith(".png"):
+                    names.append(p[:-4])
+        except (CoverOffline, ValueError, AttributeError, TypeError):
+            answered = False
+        if not names:  # directory listing of the libretro server
+            try:
+                page = fetch(LIBRETRO_SITE_DIR.format(system=quote(system)))
+                answered = answered or page is not None
+                text = (page or b"").decode("utf-8", "replace")
+                for href in re.findall(r'href="([^"?#]+?\.png)"', text, re.I):
+                    n = unquote(href.rsplit("/", 1)[-1])[:-4]
+                    if n and n not in names:
+                        names.append(n)
+            except CoverOffline:
+                pass
+        if names or answered:
+            try:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({"time": int(time.time()), "names": names}), "utf-8")
+            except OSError:
+                pass
+        return names
+
+
+def libretro_fetch(lr: str, name: str, fetch=http_get, state=None):
+    """Box-art PNG bytes of an exact libretro name, or None. GitHub first, then the
+    libretro server (from then on, if GitHub can't be reached). Raises CoverOffline
+    when neither answers."""
+    from urllib.parse import quote
+    state = state if state is not None else {"github": True}
+    fname = quote(libretro_name(name))
+    if state.get("github", True):
+        try:
+            data = fetch(LIBRETRO_RAW.format(repo=lr.replace(" ", "_"), name=fname))
+            return data if data and image_kind(data) else None
+        except CoverOffline:
+            state["github"] = False
+    data = fetch(LIBRETRO_SITE.format(system=quote(lr), name=fname))
+    return data if data and image_kind(data) else None
+
+
+def search_covers(system: str, query: str, region: str = "", cache: CoverCache = None,
+                  fetch=http_get, limit: int = 30):
+    """Candidates for the Search cover window -> ([(libretro system, name, score)], message)."""
+    repos = LIBRETRO_SYSTEMS.get(system)
+    if not repos:
+        return [], f"No free online box art for {system}."
+    out, offline = [], ""
+    for lr in repos:
+        try:
+            names = (cache or CoverCache()).listing(lr, fetch)
+        except CoverOffline as e:
+            names, offline = [], str(e)
+        out += [(lr, n, sc) for sc, n in rank_listed(names, query, region, limit)]
+    out.sort(key=lambda t: (-t[2], _region_rank(t[1], region)))
+    if out:
+        return out[:limit], ""
+    if offline:
+        return [], "Offline: couldn't read the list of covers."
+    return [], ("Nothing close in libretro-thumbnails (or its list couldn't be read). "
+                "You can still try the exact name you typed.")
+
+
+def libretro_lookup(system: str, stem: str, region: str = "", fetch=http_get,
+                    cache: CoverCache = None):
+    """Box art from libretro-thumbnails -> (bytes, "libretro: <name>") or (None, why).
+    Tries likely exact names, then the closest title in that system's list of names.
+    Raises CoverOffline when no server answers at all."""
+    repos = LIBRETRO_SYSTEMS.get(system)
+    if not repos:
+        return None, f"no free online box art for {system} - use Set from file"
+    tried, state = set(), {"github": True}
+
+    def get(lr, name):
+        if (lr, name) in tried:
+            return None
+        tried.add((lr, name))
+        return libretro_fetch(lr, name, fetch, state)
+
+    for lr in repos:
+        for name in cover_names(stem, region):
+            data = get(lr, name)
+            if data:
+                return data, f"libretro: {name}"
+    if cache is not None:  # no exact name: pick from the list of what exists
+        best = None
+        for lr in repos:
+            try:
+                names = cache.listing(lr, fetch)
+            except CoverOffline:
+                names = []
+            ranked = rank_listed(names, stem, region, limit=5)
+            if ranked and (best is None or ranked[0][0] > best[0]):
+                best = (ranked[0][0], lr, ranked[0][1])
+        if best and best[0] >= COVER_FUZZY_MIN:
+            data = get(best[1], best[2])
+            if data:
+                return data, f"libretro: {best[2]}"
+        if best:
+            return None, (f"no match in libretro-thumbnails (closest: {best[2]}) - "
+                          "try Search cover...")
+    return None, "no match in libretro-thumbnails - try Search cover..."
+
+
+def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
+               force: bool = False, keys=None):
+    """Cover for a ROM -> (path or None, message). Looks in the cache first, then the
+    local sources, then online (only if `online`). `force` retries after a miss/removal."""
+    key = cache.key(rom)
+    p = cache.path(key)
+    if p:
+        return p, "saved cover (" + (cache.entry(key).get("source") or "cache") + ")"
+    if cache.recent_miss(key) and not force:
+        e = cache.entry(key)
+        return None, ("cover removed - use Find cover to look again"
+                      if e.get("source") == "removed" else
+                      (e.get("why") or "no cover found earlier") + " (checked recently)")
+    local = local_cover_file(rom.path)
+    if local:
+        try:
+            p, why = cache.store(key, local.read_bytes(), f"file: {local.name}")
+            if p:
+                return p, f"from {local.name}"
+        except OSError:
+            pass
+    if rom.path.suffix.lower() == ".pkg":
+        icon = read_pkg_icon(rom.path)
+        if icon:
+            p, why = cache.store(key, icon, "package icon")
+            if p:
+                return p, "icon stored in the package"
+    if rom.path.suffix.lower() in SWITCH_EXT:
+        try:
+            ctl = read_switch_control(rom.path, keys if keys is not None else find_keys())
+        except SwitchIconError as e:
+            return None, f"Switch icon: {e}"
+        p, why = cache.store(key, ctl["icon"], "icon inside the file",
+                             {"title": ctl["title"], "publisher": ctl["publisher"]})
+        return (p, "icon inside the file") if p else (None, why)
+    if not online:
+        return None, ("online lookup is off - tick 'Look up covers online', or use "
+                      "Set from file")
+    try:
+        data, how = libretro_lookup(rom.system, cover_title(rom), rom.region, fetch, cache)
+    except CoverOffline as e:
+        return None, f"offline - couldn't reach the cover servers ({e})"
+    if data:
+        p, why = cache.store(key, data, how)
+        return (p, how) if p else (None, why)
+    cache.note_miss(key, how)
+    return None, how
+
+
+def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=http_get,
+                 keys=None):
+    """Find covers for many ROMs in the background. Posts ("cover_progress", i, n) and
+    finally ("cover_bulk_done", found, total, stopped, offline_message, missing) where
+    missing = [(system, file name, why)] for the games still without a cover."""
+    found, offline, stopped, missing = 0, "", False, []
+    for i, rom in enumerate(roms, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
+        try:
+            p, msg = find_cover(rom, cache, online, fetch, keys=keys)
+        except Exception as e:  # never let one odd file stop the run
+            p, msg = None, str(e)
+        if p:
+            found += 1
+        elif msg.startswith("offline"):
+            offline = msg
+            break
+        else:
+            missing.append((rom.system, rom.path.name, msg))
+        q.put(("cover_progress", i, len(roms)))
+    q.put(("cover_bulk_done", found, len(roms), stopped, offline, missing))
+
+
+def missing_report(missing: list) -> str:
+    """Text listing the games without a cover, grouped by system."""
+    by = defaultdict(list)
+    for system, name, why in missing:
+        by[system].append((name, why))
+    lines = [f"{len(missing):,} game(s) without a cover", ""]
+    for system in sorted(by, key=lambda s: (-len(by[s]), s)):
+        items = by[system]
+        note = ("  (no free online box art: use Set from file or images next to the ROMs)"
+                if system not in LIBRETRO_SYSTEMS and system != "Nintendo Switch" else "")
+        lines.append(f"{system}: {len(items):,}{note}")
+        for name, why in sorted(items):
+            lines.append(f"    {name}" + (f"  -  {why}" if why and not note else ""))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_selftest_covers() -> int:
+    """`<exe> --selftest-covers`: Pillow is bundled and can read, shrink and show a cover
+    (used by the build check). Exit 0 when it works."""
+    try:
+        import io
+        Image = _pil()
+        if Image is None:
+            print("covers: Pillow missing")
+            return 1
+        jpg = io.BytesIO()
+        Image.new("RGB", (900, 1200), (40, 90, 200)).save(jpg, "JPEG")
+        data, ext = normalize_cover(jpg.getvalue())
+        if not data or ext != ".png":
+            print(f"covers: normalize failed ({ext})")
+            return 1
+        cache = CoverCache(Path(tempfile.mkdtemp()))
+        p, why = cache.store("selftest", jpg.getvalue(), "selftest")
+        from PIL import ImageTk
+        root = tk.Tk()
+        root.withdraw()
+        im = Image.open(p)
+        im.thumbnail((226, 296))
+        photo = ImageTk.PhotoImage(im, master=root)
+        size = (photo.width(), photo.height())
+        root.destroy()
+        _aes()  # Switch icons: pycryptodome must be bundled too
+        print(f"covers ok {size[0]}x{size[1]}")
+        return 0 if size == (222, 296) else 1
+    except Exception as e:
+        print(f"covers: {e.__class__.__name__}: {e}")
+        return 1
+
+
 def load_config() -> dict:
     try:
         return json.loads(CONFIG_FILE.read_text())
@@ -2503,13 +3523,13 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title(APP_NAME)
+        self.title(f"{APP_NAME} {APP_VERSION}")
         try:  # window / taskbar icon (the .exe file icon comes from assets/icon.ico)
             self._icon = tk.PhotoImage(data="".join(APP_ICON_PNG))
             self.iconphoto(True, self._icon)
         except Exception:
             pass
-        self.geometry("1220x760")
+        self.geometry("1440x860")
         self.minsize(1000, 600)
         self.cfg = load_config()
         self.q = queue.Queue()
@@ -2521,6 +3541,8 @@ class App(tk.Tk):
         self._search_job = None
         self._last_mode = "move"
         self._card_key, self._card_cache = None, None
+        self.covers = CoverCache()
+        self._cover_gen, self._cover_job, self._cover_img = 0, None, None
         self._setup_style()
         self._build_ui()
         self._on_profile_change(initial=True)
@@ -2662,6 +3684,23 @@ class App(tk.Tk):
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *a: self._schedule_refresh())
         ttk.Entry(bar, textvariable=self.search_var, width=30).pack(side="left", padx=8)
+        self.hidden_regions = set(self.cfg.get("hide_regions", [])) & set(FILTER_REGIONS)
+        self.hidden_types = set(self.cfg.get("hide_types", [])) & set(FILTER_TYPES)
+        fbar = ttk.Frame(main, style="Card.TFrame")  # second row: filters + count
+        fbar.pack(fill="x", pady=(0, 8))
+        ttk.Label(fbar, text="Show", style="Card.TLabel").pack(side="left")
+        self.region_btn = ttk.Menubutton(fbar, width=14)
+        self.region_btn.pack(side="left", padx=(8, 6))
+        self.region_menu = tk.Menu(self.region_btn, tearoff=0,
+                                   postcommand=lambda: self._fill_filter_menu("region"))
+        self.region_btn["menu"] = self.region_menu
+        self.type_btn = ttk.Menubutton(fbar, width=14)
+        self.type_btn.pack(side="left")
+        self.type_menu = tk.Menu(self.type_btn, tearoff=0,
+                                 postcommand=lambda: self._fill_filter_menu("type"))
+        self.type_btn["menu"] = self.type_menu
+        self._filter_vars = {}
+        self._update_filter_labels()
         ttk.Button(bar, text="Assign system...", command=self.assign_system).pack(side="left")
         # Switch: one click compresses the selected NSP/XCI (or all listed) with the saved
         # settings; the first time (no nsz or keys yet) it opens the settings window instead
@@ -2672,7 +3711,7 @@ class App(tk.Tk):
         self.nsz_btn = ttk.Button(bar, text="Switch NSZ...", command=self.open_switch_tools)
         self.nsz_btn.pack(side="left", padx=(8, 0))
         self.count_var = tk.StringVar()
-        ttk.Label(bar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
+        ttk.Label(fbar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -2697,6 +3736,10 @@ class App(tk.Tk):
             fill="x", pady=(8, 0))
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
+        cov = ttk.Frame(paned, style="Card.TFrame", padding=10)
+        paned.add(cov, weight=0)
+        self._build_cover_panel(cov)
+
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label="Assign system...", command=self.assign_system)
         self.menu.add_command(label="Show in folder", command=self.show_in_folder)
@@ -2708,6 +3751,11 @@ class App(tk.Tk):
                           ("verify", "Switch: verify"), ("info", "Switch: show info")):
             self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
         self.menu.add_separator()
+        self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
+        self.menu.add_command(label="Find cover", command=self.find_cover_now)
+        self.menu.add_command(label="Search cover...", command=self.search_cover)
+        self.menu.add_command(label="Remove cover", command=self.remove_cover)
+        self.menu.add_separator()
         self.menu.add_command(label="Remove from list", command=self.remove_selected)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(ev, self._on_right_click)
@@ -2716,7 +3764,8 @@ class App(tk.Tk):
 
         # options + actions
         bottom = ttk.Frame(outer, style="Card.TFrame", padding=14)
-        bottom.pack(fill="x", pady=(10, 0))
+        # packed before the list so a short window shrinks the list, not the Organize bar
+        bottom.pack(side="bottom", fill="x", pady=(10, 0), before=paned)
         opts = ttk.Frame(bottom, style="Card.TFrame")
         opts.pack(fill="x")
         self.mode_var = tk.StringVar(value=self.cfg.get("mode", "move"))
@@ -2794,6 +3843,296 @@ class App(tk.Tk):
         self.dup_btn.pack(side="right", padx=8)
         ttk.Button(foot, text="Check SD card", command=self.check_card).pack(side="right")
 
+    COVER_W = 230  # width of the cover panel; the picture uses the height that's free
+
+    def _build_cover_panel(self, cov):
+        ttk.Label(cov, text="Cover", style="Section.TLabel").pack(side="top", anchor="w",
+                                                                  pady=(0, 6))
+        # packed bottom-up so the buttons always show and the picture takes what's left
+        ttk.Label(cov, text="From libretro-thumbnails; each is saved on this PC.",
+                  style="CardMuted.TLabel", wraplength=self.COVER_W).pack(side="bottom", anchor="w")
+        self.covers_online_var = tk.BooleanVar(value=self.cfg.get("covers_online", False))
+        ttk.Checkbutton(cov, text="Look up covers online", variable=self.covers_online_var,
+                        style="Card.TCheckbutton").pack(side="bottom", anchor="w", pady=(10, 0))
+        row3 = ttk.Frame(cov, style="Card.TFrame")
+        row3.pack(side="bottom", fill="x", pady=(6, 0))
+        self.covers_all_btn = ttk.Button(row3, text="Covers for list", command=self.get_all_covers)
+        self.covers_all_btn.pack(side="left")
+        row2 = ttk.Frame(cov, style="Card.TFrame")
+        row2.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(row2, text="Find cover", command=self.find_cover_now).pack(side="left")
+        ttk.Button(row2, text="Search cover...", command=self.search_cover
+                   ).pack(side="left", padx=(6, 0))
+        row = ttk.Frame(cov, style="Card.TFrame")
+        row.pack(side="bottom", fill="x")
+        ttk.Button(row, text="Set from file...", command=self.set_cover_from_file
+                   ).pack(side="left")
+        ttk.Button(row, text="Remove", command=self.remove_cover).pack(side="left", padx=(6, 0))
+        self.cover_title_var = tk.StringVar()
+        self.cover_src_var = tk.StringVar()
+        ttk.Label(cov, textvariable=self.cover_src_var, style="CardMuted.TLabel",
+                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(2, 8))
+        ttk.Label(cov, textvariable=self.cover_title_var, style="Section.TLabel",
+                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(8, 0))
+        self.cover_box = tk.Frame(cov, width=self.COVER_W, height=120, bg="#eef0f6",
+                                  highlightthickness=1, highlightbackground=BORDER)
+        self.cover_box.pack(side="top", fill="both", expand=True)
+        self.cover_box.pack_propagate(False)
+        self.cover_label = tk.Label(self.cover_box, bg="#eef0f6", fg=MUTED, font=(FONT, 10),
+                                    text="Select a game", wraplength=self.COVER_W - 20)
+        self.cover_label.pack(fill="both", expand=True)
+        self._cover_path, self._cover_size, self._resize_job = None, None, None
+        self.cover_box.bind("<Configure>", self._on_cover_resize)
+
+    def _on_cover_resize(self, e):
+        size = (e.width, e.height)
+        if self._cover_path and size != self._cover_size:
+            if self._resize_job:
+                self.after_cancel(self._resize_job)
+            self._resize_job = self.after(120, lambda: self._display_cover(
+                self._cover_path, self.cover_src_var.get()))
+
+    # ---- covers -----------------------------------------------------------
+    def _cover_rom(self, quiet=False):
+        sel = self._selected_roms()
+        if len(sel) != 1:
+            if not quiet:
+                messagebox.showinfo(APP_NAME, "Select one game first.")
+            return None
+        return sel[0]
+
+    def _display_cover(self, path, text=""):
+        self._cover_img, self._cover_path, self._resize_job = None, path, None
+        if path:
+            try:
+                self._cover_img = self._load_cover_image(path)
+            except Exception as e:
+                text = f"couldn't show the cover ({e.__class__.__name__})"
+        if self._cover_img is not None:
+            self.cover_label.config(image=self._cover_img, text="")
+        else:
+            self.cover_label.config(image="", text="No cover")
+        self.cover_src_var.set(text)
+
+    def _load_cover_image(self, path):
+        self.cover_box.update_idletasks()
+        self._cover_size = (self.cover_box.winfo_width(), self.cover_box.winfo_height())
+        w, h = max(self._cover_size[0] - 6, 60), max(self._cover_size[1] - 6, 60)
+        Image = _pil()
+        if Image is not None:
+            from PIL import ImageTk
+            im = Image.open(path)
+            im.thumbnail((w, h))
+            return ImageTk.PhotoImage(im)
+        img = tk.PhotoImage(file=str(path))  # PNG / GIF without Pillow
+        f = max(1, math.ceil(max(img.width() / w, img.height() / h)))
+        return img.subsample(f) if f > 1 else img
+
+    def _show_cover(self, rom=None, force=False):
+        """Show the selected game's cover; looks it up in the background if needed."""
+        self._cover_gen += 1
+        gen = self._cover_gen
+        if self._cover_job:
+            self.after_cancel(self._cover_job)
+            self._cover_job = None
+        if rom is None:
+            self.cover_title_var.set("")
+            self._display_cover(None, "")
+            self.cover_label.config(text="Select a game")
+            return
+        self.cover_title_var.set(self._cover_name(rom))
+        key = self.covers.key(rom)
+        p = self.covers.path(key)
+        if p and not force:
+            self._display_cover(p, "Saved cover (" + (self.covers.entry(key).get("source")
+                                                       or "cache") + ")")
+            return
+        self.cover_label.config(image="", text="Looking for a cover...")
+        self.cover_src_var.set("")
+        online = self.covers_online_var.get()
+        keys = self._switch_keys()
+
+        def work():
+            try:
+                p, msg = find_cover(rom, self.covers, online, force=force, keys=keys)
+            except Exception as e:
+                p, msg = None, f"cover lookup failed: {e}"
+            self.q.put(("cover_found", gen, p, msg))
+
+        # wait a moment so arrowing through the list doesn't start a lookup per row
+        self._cover_job = self.after(
+            150, lambda: threading.Thread(target=work, daemon=True).start())
+
+    def set_cover_from_file(self):
+        rom = self._cover_rom()
+        if not rom:
+            return
+        f = filedialog.askopenfilename(
+            title="Choose a cover image", initialdir=str(rom.path.parent),
+            filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("All files", "*.*")])
+        if not f:
+            return
+        try:
+            data = Path(f).read_bytes()
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't read the image:\n{e}")
+            return
+        p, why = self.covers.store(self.covers.key(rom), data, "set by you")
+        if not p:
+            messagebox.showerror(APP_NAME, f"Couldn't use that image: {why}")
+            return
+        self._show_cover(rom)
+
+    def remove_cover(self):
+        rom = self._cover_rom()
+        if rom:
+            self.covers.remove(self.covers.key(rom))
+            self._show_cover(rom)
+
+    def find_cover_now(self):
+        rom = self._cover_rom()
+        if not rom:
+            return
+        if not self.covers_online_var.get():
+            if messagebox.askyesno(APP_NAME, "Online covers are off.\n\nTurn them on and look "
+                                   "this game up in libretro-thumbnails?\n(Covers are saved on "
+                                   "this PC, so each one is downloaded only once.)"):
+                self.covers_online_var.set(True)
+        key = self.covers.key(rom)
+        if self.covers.path(key):
+            self._show_cover(rom)
+            self.cover_src_var.set(self.cover_src_var.get() + " - press Remove first to look "
+                                   "for a different one")
+            return
+        self._show_cover(rom, force=True)
+
+    def _switch_keys(self):
+        return find_keys(self._nsz_opts().get("keys", ""))
+
+    def _cover_name(self, rom):
+        return self.covers.entry(self.covers.key(rom)).get("title") or cover_title(rom)
+
+    def search_cover(self):
+        """Pick a cover from the closest libretro-thumbnails names, or type a name."""
+        rom = self._cover_rom()
+        if not rom:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title("Search cover")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        dlg.geometry("620x440")
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text=f"{rom.system}: {rom.path.name}", style="Muted.TLabel").pack(anchor="w")
+        top = ttk.Frame(frm)
+        top.pack(fill="x", pady=(8, 8))
+        query = tk.StringVar(value=_split_tags(cover_title(rom))[0])
+        ent = ttk.Entry(top, textvariable=query)
+        ent.pack(side="left", fill="x", expand=True)
+        box = tk.Listbox(frm, activestyle="none", font=(FONT, 10), height=12)
+        box.pack(fill="both", expand=True)
+        status = tk.StringVar(value="")
+        ttk.Label(frm, textvariable=status, style="Muted.TLabel", wraplength=580).pack(
+            anchor="w", pady=(6, 0))
+        bottom = ttk.Frame(frm)
+        bottom.pack(fill="x", pady=(8, 0))
+        results, local_q = [], queue.Queue()
+        online_note = ("" if self.covers_online_var.get() else
+                       "Online lookup is off; searching anyway for this one game. ")
+
+        def run(target):
+            def work():
+                try:
+                    local_q.put(target())
+                except Exception as e:
+                    local_q.put(("error", str(e)))
+            threading.Thread(target=work, daemon=True).start()
+            poll()
+
+        def poll():
+            try:
+                res = local_q.get_nowait()
+            except queue.Empty:
+                if dlg.winfo_exists():
+                    dlg.after(100, poll)
+                return
+            if not dlg.winfo_exists():
+                return
+            if res[0] == "found":
+                results[:] = res[1]
+                box.delete(0, "end")
+                for lr, name, sc in results:
+                    box.insert("end", f"{name}    ({sc:.0%} match)")
+                status.set(online_note + (res[2] or f"{len(results)} match(es). "
+                                          "Double-click one to use it."))
+                if results:
+                    box.selection_set(0)
+            elif res[0] == "stored":
+                dlg.destroy()
+                self._show_cover(rom)
+            else:
+                status.set(res[1])
+
+        def do_search(_e=None):
+            status.set("Searching...")
+            q_text = query.get().strip()
+            run(lambda: ("found",) + search_covers(rom.system, q_text, rom.region, self.covers))
+
+        def use(lr, name):
+            def target():
+                try:
+                    data = libretro_fetch(lr, name)
+                except CoverOffline as e:
+                    return ("error", f"Offline: {e}")
+                if not data:
+                    return ("error", f"No cover named '{name}' in libretro-thumbnails.")
+                p, why = self.covers.store(self.covers.key(rom), data, f"libretro: {name}")
+                return ("stored",) if p else ("error", why)
+            status.set("Downloading...")
+            run(target)
+
+        def use_selected(_e=None):
+            sel = box.curselection()
+            if sel:
+                lr, name, _ = results[sel[0]]
+                use(lr, name)
+
+        def use_typed():
+            repos = LIBRETRO_SYSTEMS.get(rom.system)
+            if not repos:
+                status.set(f"No free online box art for {rom.system}.")
+                return
+            use(repos[0], query.get().strip())
+
+        ttk.Button(top, text="Search", command=do_search).pack(side="left", padx=(8, 0))
+        ttk.Button(bottom, text="Use selected", style="Accent.TButton",
+                   command=use_selected).pack(side="right")
+        ttk.Button(bottom, text="Try the exact name typed", command=use_typed
+                   ).pack(side="right", padx=8)
+        ttk.Button(bottom, text="Close", command=dlg.destroy).pack(side="left")
+        box.bind("<Double-Button-1>", use_selected)
+        ent.bind("<Return>", do_search)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        ent.focus_set()
+        do_search()
+
+    def get_all_covers(self):
+        if self.busy:
+            return
+        roms = [self.by_uid[int(i)] for i in self.tree.get_children() if int(i) in self.by_uid]
+        if not roms:
+            messagebox.showinfo(APP_NAME, "Scan a folder first.")
+            return
+        online = self.covers_online_var.get()
+        if not online and not messagebox.askyesno(
+                APP_NAME, "Online covers are off, so only covers next to your ROMs and icons "
+                "inside PS4 / PS5 packages will be found.\n\nContinue?"):
+            return
+        self._set_busy(True, f"Looking for covers for {len(roms):,} game(s)...")
+        threading.Thread(target=cover_worker, args=(roms, self.covers, online, self.q, self.cancel),
+                         kwargs={"keys": self._switch_keys()}, daemon=True).start()
+
     # ---- small helpers ----------------------------------------------------
     def _browse(self, var):
         d = filedialog.askdirectory(initialdir=var.get() or str(Path.home()))
@@ -2821,7 +4160,8 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn,
+                  self.covers_all_btn):
             b.config(state=state)
         self.progress.stop()
         self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",
@@ -3108,7 +4448,7 @@ class App(tk.Tk):
         dest_root = self._dest_path()
         query = self.search_var.get().strip().lower()
         rows = [r for r in self.roms
-                if self._in_filter(r.system)
+                if self._in_filter(r.system) and self._visible_by_filters(r)
                 and (not query or query in r.path.name.lower()
                      or (r.pkg and query in " ".join((r.pkg.get("title", ""), r.pkg.get(
                          "title_id", ""), r.pkg.get("content_id", ""))).lower()))]
@@ -3168,11 +4508,59 @@ class App(tk.Tk):
             arrow = (" v" if self.sort_rev else " ^") if cid == self.sort_col else ""
             self.tree.heading(cid, text=title + arrow)
         total = sum(r.size for r in rows)
-        self.count_var.set(f"{len(rows):,} shown  -  {human(total)}" if self.roms else "")
+        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        self.count_var.set((f"{len(rows):,} shown  -  {human(total)}"
+                            + (f"  ({hidden:,} hidden by filters)" if hidden else ""))
+                           if self.roms else "")
 
     def sort_by(self, col):
         self.sort_rev = (not self.sort_rev) if col == self.sort_col else False
         self.sort_col = col
+        self.refresh()
+
+    # ---- region / type filters ---------------------------------------------
+    def _visible_by_filters(self, r):
+        return passes_filters(r, self.hidden_regions, self.hidden_types)
+
+    def _update_filter_labels(self):
+        for btn, hidden, total, name in ((self.region_btn, self.hidden_regions, FILTER_REGIONS,
+                                          "Region"), (self.type_btn, self.hidden_types,
+                                                      FILTER_TYPES, "Type")):
+            shown = len(total) - len(hidden)
+            btn.config(text=f"{name}: " + ("All" if not hidden else f"{shown} of {len(total)}"))
+
+    def _fill_filter_menu(self, which):
+        menu = self.region_menu if which == "region" else self.type_menu
+        values = FILTER_REGIONS if which == "region" else FILTER_TYPES
+        hidden = self.hidden_regions if which == "region" else self.hidden_types
+        counts = Counter()
+        for r in self.roms:
+            if which == "region":
+                counts.update(region_buckets(r.region))
+            else:
+                counts[rom_type(r)] += 1
+        menu.delete(0, "end")
+        menu.add_command(label="Show all", command=lambda: self._set_filter(which, set()))
+        menu.add_command(label="Hide all", command=lambda: self._set_filter(which, set(values)))
+        menu.add_separator()
+        for v in values:
+            var = tk.BooleanVar(value=v not in hidden)
+            self._filter_vars[(which, v)] = var
+            menu.add_checkbutton(label=f"{v}   ({counts[v]:,})" if self.roms else v,
+                                 variable=var, command=lambda v=v: self._toggle_filter(which, v))
+
+    def _toggle_filter(self, which, value):
+        hidden = set(self.hidden_regions if which == "region" else self.hidden_types)
+        hidden ^= {value}
+        self._set_filter(which, hidden)
+
+    def _set_filter(self, which, hidden):
+        if which == "region":
+            self.hidden_regions = set(hidden)
+        else:
+            self.hidden_types = set(hidden)
+        self._update_filter_labels()
+        self._update_sidebar()
         self.refresh()
 
     def _in_filter(self, system):
@@ -3181,7 +4569,7 @@ class App(tk.Tk):
 
     def _update_sidebar(self):
         self._update_ps_row()
-        counts = Counter(r.system for r in self.roms)
+        counts = Counter(r.system for r in self.roms if self._visible_by_filters(r))
         makers = defaultdict(list)
         for name in counts:
             makers[maker_of(name)].append(name)
@@ -3189,7 +4577,7 @@ class App(tk.Tk):
         if f and not (f[1:] in makers if f.startswith("@") else f in counts):
             self.system_filter = f = None
         self.side.delete(*self.side.get_children())
-        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({len(self.roms):,})")
+        self.side.insert("", "end", iid="__all__", text=f"All ROMs   ({sum(counts.values()):,})")
         for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
             total = sum(counts[n] for n in makers[mk])
             label = "Unknown" if mk == "_Unknown" else mk
@@ -3234,8 +4622,10 @@ class App(tk.Tk):
             if r.pkg and r.pkg.get("content_id"):
                 text += f"  (content ID {r.pkg['content_id']})"
             self.detail_var.set(text)
+            self._show_cover(r)
         else:
             self.detail_var.set(f"{len(sel)} ROMs selected" if sel else "")
+            self._show_cover(None)
 
     # ---- actions: list editing -------------------------------------------
     def assign_system(self):
@@ -3435,6 +4825,9 @@ class App(tk.Tk):
 
         mode = self.mode_var.get()
         msg = f"{mode.capitalize()} {len(plan):,} {scope} ROM(s) into:\n{dest}\n"
+        hidden = sum(1 for r in self.roms if not self._visible_by_filters(r))
+        if hidden and scope == "listed":
+            msg += f"\n{hidden:,} ROM(s) hidden by the region / type filters are left as they are.\n"
         unknown = sum(1 for r, *_ in plan if r.system == "Unknown")
         if unknown:
             msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
@@ -3508,8 +4901,11 @@ class App(tk.Tk):
         threading.Thread(target=undo_worker, args=(data, self.q, self.cancel), daemon=True).start()
 
     def export_csv(self):
-        if not self.roms:
-            messagebox.showinfo(APP_NAME, "Nothing to export yet.")
+        rows = [self.by_uid[int(i)] for i in self.tree.get_children() if int(i) in self.by_uid]
+        if not rows:
+            messagebox.showinfo(APP_NAME, "Nothing to export yet." if not self.roms else
+                                "Nothing is listed: check the search, system, region and "
+                                "type filters.")
             return
         path = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="roms.csv",
                                             filetypes=[("CSV", "*.csv")])
@@ -3520,14 +4916,14 @@ class App(tk.Tk):
                 w = csv.writer(f)
                 w.writerow(["File", "Path", "System", "Identified by", "Note", "Region",
                             "Size (bytes)", "Duplicate of", "Title", "Title ID", "Content ID",
-                            "Package type", "Version"])
-                for r in sorted(self.roms, key=lambda r: (r.system, r.path.name.lower())):
+                            "Package type", "Version", "Type"])
+                for r in sorted(rows, key=lambda r: (r.system, r.path.name.lower())):
                     pk = r.pkg or {}
                     w.writerow([r.path.name, str(r.path), r.system, r.how, r.note, r.region,
                                 r.size, r.dup_of, pk.get("title", ""), pk.get("title_id", ""),
                                 pk.get("content_id", ""), pk.get("kind", ""),
-                                pk.get("version", "")])
-            self.status_var.set(f"Exported {len(self.roms):,} rows to {path}")
+                                pk.get("version", ""), rom_type(r)])
+            self.status_var.set(f"Exported {len(rows):,} listed row(s) to {path}")
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Couldn't write the file:\n{e}")
 
@@ -3900,6 +5296,27 @@ class App(tk.Tk):
                                  value=(i - 1) * 100 + (pct or 0))
             self.status_var.set(f"{step} {i:,}/{total:,}: {name}"
                                 + (f" - {pct:.0f}%" if pct is not None else ""))
+        elif kind == "cover_found":
+            _, gen, p, msg = msg
+            if gen == self._cover_gen:
+                self._display_cover(p, msg[:1].upper() + msg[1:])
+                rom = self._cover_rom(quiet=True)
+                if rom:
+                    self.cover_title_var.set(self._cover_name(rom))
+        elif kind == "cover_progress":
+            self._set_progress(msg[1], msg[2], "Covers:")
+        elif kind == "cover_bulk_done":
+            _, found, total, stopped, offline = msg[:5]
+            missing = msg[5] if len(msg) > 5 else []
+            text = (("Stopped. " if stopped else "") + f"Covers: {found:,} of {total:,} game(s) "
+                    "have one.")
+            self._set_busy(False, text + (" " + offline[:1].upper() + offline[1:]
+                                          if offline else ""))
+            rom = self._cover_rom(quiet=True)
+            if rom:
+                self._show_cover(rom)
+            if missing and not offline:
+                self._show_text("Games without a cover", missing_report(missing))
         elif kind == "nsz_done":
             self._nsz_done(*msg[1:])
         elif kind == "nsz_installed":
@@ -3938,7 +5355,9 @@ class App(tk.Tk):
                "saves": self.saves_var.get(), "deep": self.deep_var.get(),
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
-               "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get()}
+               "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
+               "covers_online": self.covers_online_var.get(),
+               "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types)}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):
@@ -3961,4 +5380,6 @@ if __name__ == "__main__":
         sys.exit(run_bundled_nsz(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest-worker":
         sys.exit(run_selftest_worker())
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest-covers":
+        sys.exit(run_selftest_covers())
     App().mainloop()
