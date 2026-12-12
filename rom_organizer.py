@@ -2151,7 +2151,6 @@ FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
 COLUMNS = {  # id: (heading, width, stretch, anchor)
     "name": ("File", 300, True, "w"),
     "system": ("System", 150, False, "w"),
-    "how": ("Identified by", 95, False, "w"),
     "region": ("Region", 90, False, "w"),
     "size": ("Size", 80, False, "e"),
     "dest": ("Will go to", 260, True, "w"),
@@ -2774,7 +2773,6 @@ class App(tk.Tk):
         keys = {
             "name": lambda r: r.path.name.lower(),
             "system": lambda r: (r.system.lower(), r.path.name.lower()),
-            "how": lambda r: r.how,
             "region": lambda r: r.region,
             "size": lambda r: r.size,
             "dest": lambda r: info[r.uid][0].lower(),
@@ -2790,7 +2788,7 @@ class App(tk.Tk):
             if tag:
                 tags += (tag,)
             self.tree.insert("", "end", iid=str(r.uid), tags=tags,
-                             values=(r.path.name, r.system, r.how or "-", r.region,
+                             values=(r.path.name, r.system, r.region,
                                      human(r.size), dest_text, status))
         keep = [i for i in selected if self.tree.exists(i)]
         if keep:
@@ -2861,8 +2859,7 @@ class App(tk.Tk):
         sel = self._selected_roms()
         if len(sel) == 1:
             r = sel[0]
-            text = f"{r.system} - identified by {(r.how or 'nothing').lower()}"
-            self.detail_var.set(text + (f": {r.note}" if r.note else ""))
+            self.detail_var.set(r.system + (f": {r.note}" if r.note else ""))
         else:
             self.detail_var.set(f"{len(sel)} ROMs selected" if sel else "")
 
