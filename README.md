@@ -70,24 +70,46 @@ files, verify hash/signature, see missing keys).
 - macOS / Linux: launched through `wine` if it's on PATH (untested; .NET 8 must be set up in Wine).
   Up to 8 windows per click.
 
+## Game covers
+Select a game: its cover shows in the **Cover** panel on the right. Where it comes from, in order:
+1. a cover you set yourself (**Set from file...**, PNG / JPG / GIF / BMP / WebP);
+2. an image next to the ROM with the same name (`Game (USA).png`), or in a `covers`, `boxart`,
+   `Named_Boxarts`, `images` or `media/covers` folder beside it;
+3. PS4 / PS5 `.pkg`: the `icon0.png` stored in the clear in the package (nothing is decrypted;
+   Switch, PS3 and Vita icons are encrypted, so those need 1, 2 or 4);
+4. only if **Look up covers online** is ticked (off by default): box art from
+   [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails), the free,
+   community-made set RetroArch uses. Looked up by No-Intro name (`Title (Region)`, GoodTools
+   `(U) [!]` names are converted); if the exact name isn't there, the list of names for that
+   system is read once (GitHub API, cached 30 days) and the closest title in your region is used.
+   Files come from `raw.githubusercontent.com`, or `thumbnails.libretro.com` if GitHub can't be reached.
+- Every cover is saved once in `~/.rom_organizer_covers` (shrunk to 512 px, PNG), so it works
+  offline afterwards and survives moving / organizing the ROM. Misses aren't asked for again for 14 days.
+- **Covers for list** fetches covers for everything listed (Stop works; stops at the first network error).
+  **Find cover** looks again for one game; **Remove** forgets it (and stops automatic lookups for it).
+  Right-click has the same actions.
+- No internet / timeouts (8 s): the panel says "offline" and nothing else is affected.
+- No cover art is bundled with the app. Switch, PS4 / PS5, Neo Geo and arcade have no online
+  source here (libretro has none / uses other names); use local images or Set from file.
+
 ## Windows .exe
 `ROMsManager.exe` is a single file: no Python needed. It's built by GitHub Actions
 (`.github/workflows/build-exe.yml`, PyInstaller `--onefile --windowed`) on every push / PR:
 open the run under **Actions > Build Windows .exe** and download **ROMsManager-windows**.
 Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
-- nsz (and py7zr for .7z) are bundled inside; the .exe runs its own nsz as
+- nsz, py7zr (for .7z) and Pillow (JPG covers, resizing) are bundled inside; the .exe runs its own nsz as
   `ROMsManager.exe --run-nsz <nsz args>`. An `nsz` on PATH or a picked nsz.exe still wins.
 - NxFileViewer is not bundled (separate GPL app): put `NxFileViewer.exe` next to
   `ROMsManager.exe` (or in `NxFileViewer\` / `tools\` beside it) or pick it once.
 - The .exe is unsigned, so Windows SmartScreen may warn: More info > Run anyway.
 - Icon: an original red "N" tile drawn by `tools/make_icon.py` (Pillow), which writes
   `assets/icon.ico` (the .exe) and the small PNG embedded in the app (window / taskbar).
-- Build it yourself on Windows: `pip install pyinstaller nsz py7zr`, then the `pyinstaller`
+- Build it yourself on Windows: `pip install pyinstaller nsz py7zr pillow`, then the `pyinstaller`
   line from the workflow; `python tests/smoke_exe.py dist/ROMsManager.exe` checks it.
 
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg, covers). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. nsz is tested with a stand-in program that speaks its
@@ -98,4 +120,8 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 - PC Engine CD detection reads the first 4 files listed by a .cue; otherwise use Assign system.
 - PS4 / PS5 / PS3 / Vita packages are tested with synthetic headers only (no real packages);
   PS5 detection rules and the FIH layout come from public docs and are unverified on real files.
-- 64DD IPL installer and boxart/metadata packs are not handled. .rar extraction untested.
+- Covers: the online lookup is tested against a fake server (plus one manual run that fetched a real
+  SNES cover); the PS4 / PS5 icon0.png reader only against synthetic packages. A few libretro system
+  names (Intellivision, Game Gear, GBC, TurboGrafx-CD, Amiga, Pokemon Mini, Supervision) weren't
+  confirmed with a real download. The GitHub name-list step is unauthenticated (60 requests / hour).
+- 64DD IPL installer and metadata packs are not handled. .rar extraction untested.

@@ -4,7 +4,8 @@
 2. the bundled nsz starts its worker processes and reports missing keys (error 703)
    the way the app expects (JSON lines on stdout), with no keys on this machine
 3. a multiprocessing worker spawned by the windowed .exe can print without crashing
-4. the GUI starts and is still running after a few seconds (then it's closed)
+4. Pillow is bundled and can read, shrink and show a cover (--selftest-covers)
+5. the GUI starts and is still running after a few seconds (then it's closed)
 """
 import os, subprocess, sys, tempfile, time
 from pathlib import Path
@@ -49,6 +50,11 @@ ck("bundled nsz reports missing keys as JSON (error 703), exits 1 without hangin
 p = run([exe, "--selftest-worker"])
 ck("a multiprocessing worker can print (what nsz's compression workers do)",
    p.returncode == 0 and "worker exit code: 0" in p.stdout,
+   f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-3000:]}")
+
+p = run([exe, "--selftest-covers"])
+ck("covers: bundled Pillow reads, shrinks and shows an image",
+   p.returncode == 0 and "covers ok" in p.stdout,
    f"exit {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-3000:]}")
 
 gui = subprocess.Popen([exe], cwd=home, env=env)

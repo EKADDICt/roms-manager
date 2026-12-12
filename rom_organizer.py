@@ -44,6 +44,9 @@ What it does
         System/            System/Region/            System/A-Z/
   * Keeps multi-file discs (.cue + .bin tracks, .gdi) together
   * Remembers your last operation so you can UNDO it
+  * Shows a cover for the selected game: your own image, one next to the ROM,
+    the icon in a PS4/PS5 .pkg, or (opt-in) box art from libretro-thumbnails,
+    saved once on disk so it works offline afterwards
   * Opens Switch files (NSP/NSZ/XCI/XCZ) in NxFileViewer to browse their
     contents (right-click > Switch: view contents). NxFileViewer is a separate
     GPL-3.0 Windows app you download yourself; it is launched, not bundled.
@@ -2435,6 +2438,532 @@ def switch_files(paths) -> list:
     return [Path(p) for p in paths if Path(p).suffix.lower() in NXFV_EXT]
 
 
+# --------------------------------------------------------------------------
+# Game covers
+# Sources, in order: a cover you set yourself, an image next to the ROM
+# (same name, or in a covers / boxart folder), the icon stored in the clear in
+# a PS4 / PS5 .pkg (icon0.png), then - only if you turn it on - an online
+# lookup in libretro-thumbnails (the free box-art set RetroArch uses).
+# Every cover is saved once in COVERS_DIR, so the app works offline after that.
+# No cover art ships with the app.
+# --------------------------------------------------------------------------
+COVERS_DIR = Path.home() / ".rom_organizer_covers"
+COVER_MAX = 512                      # longest side of a cached cover, in pixels
+COVER_TIMEOUT = 8                    # seconds per online request
+COVER_MAX_BYTES = 8 << 20            # ignore anything bigger than this
+COVER_MISS_DAYS = 14                 # don't ask online again for a miss before this
+COVER_LIST_DAYS = 30                 # how long a downloaded list of box-art names is used
+COVER_IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp")
+COVER_DIRS = ("covers", "cover", "boxart", "boxarts", "Named_Boxarts", "box", "images",
+              "media/covers", "media/boxart", "media/box2dfront")
+LIBRETRO_RAW = "https://raw.githubusercontent.com/libretro-thumbnails/{repo}/master/Named_Boxarts/{name}.png"
+LIBRETRO_SITE = "https://thumbnails.libretro.com/{system}/Named_Boxarts/{name}.png"
+LIBRETRO_TREE = "https://api.github.com/repos/libretro-thumbnails/{repo}/git/trees/{sha}"
+LIBRETRO_URL = "https://github.com/libretro-thumbnails/libretro-thumbnails"
+# our system name -> libretro playlist name(s) (one GitHub repo each)
+LIBRETRO_SYSTEMS = {
+    "Atari 2600": ["Atari - 2600"], "Atari 5200": ["Atari - 5200"],
+    "Atari 7800": ["Atari - 7800"], "Atari Jaguar": ["Atari - Jaguar"],
+    "Atari Lynx": ["Atari - Lynx"], "ColecoVision": ["Coleco - ColecoVision"],
+    "Commodore 64": ["Commodore - 64"], "Commodore Amiga": ["Commodore - Amiga"],
+    "Fairchild Channel F": ["Fairchild - Channel F"],
+    "Famicom Disk System": ["Nintendo - Family Computer Disk System"],
+    "Game Boy": ["Nintendo - Game Boy"], "Game Boy Color": ["Nintendo - Game Boy Color"],
+    "Game Boy Advance": ["Nintendo - Game Boy Advance"],
+    "Intellivision": ["Mattel - Intellivision"],
+    "Neo Geo Pocket": ["SNK - Neo Geo Pocket"],
+    "Neo Geo Pocket Color": ["SNK - Neo Geo Pocket Color"],
+    "Nintendo 3DS": ["Nintendo - Nintendo 3DS"], "Nintendo 64": ["Nintendo - Nintendo 64"],
+    "Nintendo 64DD": ["Nintendo - Nintendo 64DD"], "Nintendo DS": ["Nintendo - Nintendo DS"],
+    "Nintendo GameCube & Wii": ["Nintendo - GameCube", "Nintendo - Wii"],
+    "Nintendo NES": ["Nintendo - Nintendo Entertainment System"],
+    "Pokemon Mini": ["Nintendo - Pokemon Mini"],
+    "Sega 32X": ["Sega - 32X"], "Sega CD": ["Sega - Mega-CD - Sega CD"],
+    "Sega Dreamcast": ["Sega - Dreamcast"], "Sega Game Gear": ["Sega - Game Gear"],
+    "Sega Genesis": ["Sega - Mega Drive - Genesis"],
+    "Sega Master System": ["Sega - Master System - Mark III"],
+    "Sega SG-1000": ["Sega - SG-1000"], "Sega Saturn": ["Sega - Saturn"],
+    "Sony PS Vita": ["Sony - PlayStation Vita"], "Sony PSP": ["Sony - PlayStation Portable"],
+    "Sony PlayStation": ["Sony - PlayStation"], "Sony PlayStation 2": ["Sony - PlayStation 2"],
+    "Sony PlayStation 3": ["Sony - PlayStation 3"],
+    "Super Nintendo": ["Nintendo - Super Nintendo Entertainment System"],
+    "TurboGrafx-16": ["NEC - PC Engine - TurboGrafx 16"],
+    "TurboGrafx-CD": ["NEC - PC Engine CD - TurboGrafx-CD"],
+    "Vectrex": ["GCE - Vectrex"], "Virtual Boy": ["Nintendo - Virtual Boy"],
+    "Watara Supervision": ["Watara - Supervision"],
+    "WonderSwan": ["Bandai - WonderSwan"], "WonderSwan Color": ["Bandai - WonderSwan Color"],
+}
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_PKG_ICON_ID = 0x1200                # icon0.png in a PS4 / PS5 package
+_GOODTOOLS_REGIONS = {"U": "USA", "E": "Europe", "J": "Japan", "W": "World",
+                      "UE": "USA, Europe", "JU": "Japan, USA", "JUE": "Japan, USA, Europe",
+                      "F": "France", "G": "Germany", "S": "Spain", "I": "Italy",
+                      "K": "Korea", "A": "Australia", "B": "Brazil"}
+_REGION_PREF = ("USA", "World", "Europe", "Japan")
+
+
+class CoverOffline(Exception):
+    """The online lookup can't reach the server (no network, timeout ...)."""
+
+
+def image_kind(data: bytes) -> str:
+    """'png', 'jpeg', 'gif', 'bmp', 'webp' or '' from the first bytes."""
+    if data[:8] == _PNG_MAGIC:
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:2] == b"BM":
+        return "bmp"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return ""
+
+
+def _pil():
+    """Pillow's Image module, or None (covers then need to be PNG or GIF)."""
+    try:
+        from PIL import Image  # bundled in the .exe
+        return Image
+    except Exception:
+        return None
+
+
+def normalize_cover(data: bytes, max_side: int = COVER_MAX):
+    """Image bytes -> (bytes, ext) ready for the cache, or (None, why).
+
+    With Pillow: any common format, shrunk to max_side and saved as PNG.
+    Without it: PNG and GIF are kept as they are (Tk shows those)."""
+    kind = image_kind(data)
+    if not kind:
+        return None, "not an image (PNG, JPG, GIF, BMP or WebP)"
+    Image = _pil()
+    if Image is None:
+        if kind in ("png", "gif"):
+            return data, "." + kind
+        return None, f"{kind.upper()} covers need Pillow (pip install pillow)"
+    try:
+        import io
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        if im.mode not in ("RGB", "RGBA"):
+            im = im.convert("RGBA" if "transparency" in im.info or im.mode in ("LA", "P")
+                            else "RGB")
+        im.thumbnail((max_side, max_side))
+        out = io.BytesIO()
+        im.save(out, "PNG", optimize=True)
+        return out.getvalue(), ".png"
+    except Exception as e:
+        return None, f"couldn't read the image ({e.__class__.__name__})"
+
+
+def libretro_name(name: str) -> str:
+    """libretro-thumbnails file name: &*/:`<>?\\| become _."""
+    return re.sub(r'[&*/:`<>?\\|"]', "_", name)
+
+
+def _split_tags(stem: str):
+    """'Title (USA) (Rev 1) [!]' -> ('Title', ['USA', 'Rev 1'])."""
+    stem = re.sub(r"\s*\[[^\]]*\]", "", stem).strip()
+    m = re.search(r"\s*\(", stem)
+    title = stem[:m.start()].strip() if m else stem
+    return title, re.findall(r"\(([^)]*)\)", stem)
+
+
+def _the_variants(title: str) -> list:
+    """'The Legend of Zelda - X' <-> 'Legend of Zelda, The - X' (No-Intro style)."""
+    out = [title]
+    head, sep, rest = title.partition(" - ")
+    if head.lower().startswith("the "):
+        out.append(f"{head[4:]}, The" + sep + rest)
+    elif head.lower().endswith(", the"):
+        out.append("The " + head[:-5] + sep + rest)
+    return out
+
+
+def cover_title(rom) -> str:
+    """The name used to look a game up: the .pkg title when there is one, else the file name."""
+    if rom.pkg and rom.pkg.get("title"):
+        return rom.pkg["title"]
+    return rom.path.stem if rom.path.suffix else rom.path.name
+
+
+def cover_names(stem: str, region: str = "") -> list:
+    """Box-art names to try for a file name, best first (No-Intro naming)."""
+    names = [stem]
+    title, tags = _split_tags(stem)
+    tags = [_GOODTOOLS_REGIONS.get(t, t) for t in tags]
+    if tags:
+        names.append(f"{title} ({tags[0]})")
+        names.append(f"{title} " + " ".join(f"({t})" for t in tags))
+    regions = []
+    if region and region not in ("Unknown", "Other"):
+        regions.append(region)
+    regions += [r for r in _REGION_PREF if r not in regions]
+    for t in _the_variants(title):
+        if not tags:
+            names += [f"{t} ({r})" for r in regions[:3]]
+        names.append(t)
+    seen, out = set(), []
+    for n in names:
+        n = re.sub(r"\s+", " ", n).strip()
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out[:8]
+
+
+def _base_key(name: str) -> str:
+    title, _ = _split_tags(name)
+    title = _the_variants(title)[-1] if title.lower().startswith("the ") else title
+    return re.sub(r"[^a-z0-9]+", "", title.lower())
+
+
+def best_listed(names: list, stem: str, region: str = ""):
+    """Pick the closest box-art name from a list of available names, or None.
+    Same title (ignoring tags, punctuation and 'The'), preferring your region."""
+    want = _base_key(stem)
+    if not want:
+        return None
+    same = [n for n in names if _base_key(n) == want]
+    if not same:
+        return None
+    pref = ([region] if region else []) + list(_REGION_PREF)
+
+    def score(n):
+        tags = " ".join(_split_tags(n)[1])
+        for i, r in enumerate(pref):
+            if r in tags:
+                return (i, len(n))
+        return (len(pref), len(n))
+    return min(same, key=score)
+
+
+def http_get(url: str, timeout: float = COVER_TIMEOUT):
+    """Bytes of url, None for 404/410, raises CoverOffline when the server can't be reached."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME.replace(' ', '')}/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read(COVER_MAX_BYTES + 1)
+            return None if len(data) > COVER_MAX_BYTES else data
+    except urllib.error.HTTPError as e:
+        if e.code in (404, 410):
+            return None
+        raise CoverOffline(f"HTTP {e.code}")
+    except Exception as e:  # URLError, timeout, SSL, connection reset ...
+        raise CoverOffline(str(getattr(e, "reason", e)) or e.__class__.__name__)
+
+
+def read_pkg_icon(path: Path):
+    """icon0.png stored in the clear in a PS4 / PS5 package, or None."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            h = _read_at(f, 0, 0x80)
+            base = 0
+            if h[:4] == PKG_MAGIC_FIH and len(h) >= 0x60:
+                base = int.from_bytes(h[0x58:0x60], "little")
+                if not 0 < base < size:
+                    return None
+                h = _read_at(f, base, 0x80)
+            if len(h) < 0x80 or h[:4] != PKG_MAGIC_CNT:
+                return None
+            count, table = min(_be(h, 0x10, 4), _PKG_MAX_ENTRIES), _be(h, 0x18, 4)
+            raw = _read_at(f, base + table, count * 32) if table else b""
+            for i in range(len(raw) // 32):
+                e = raw[i * 32:(i + 1) * 32]
+                if _be(e, 0, 4) != _PKG_ICON_ID or _be(e, 8, 4) & _PKG_ENC:
+                    continue
+                off, length = _be(e, 16, 4), _be(e, 20, 4)
+                if 0 < length <= COVER_MAX_BYTES and base + off + length <= size:
+                    data = _read_at(f, base + off, length)
+                    return data if image_kind(data) else None
+    except (OSError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def local_cover_file(path: Path):
+    """An image next to the ROM with the same name, or in a covers / boxart folder."""
+    stem = path.stem if path.suffix else path.name
+    dirs = [path.parent] + [path.parent / d for d in COVER_DIRS]
+    for d in dirs:
+        for ext in COVER_IMG_EXT:
+            for name in (stem + ext, stem + ext.upper()):
+                p = d / name
+                if p.is_file():
+                    return p
+    return None
+
+
+class CoverCache:
+    """Covers on disk: <root>/<key>.png plus index.json (where each came from, and
+    online misses so they aren't asked for again every time)."""
+
+    def __init__(self, root: Path = None):
+        self.root = Path(root) if root else COVERS_DIR
+        self.lock = threading.Lock()
+        self._index = None
+
+    # -- index --------------------------------------------------------------
+    def _load(self) -> dict:
+        if self._index is None:
+            try:
+                self._index = json.loads((self.root / "index.json").read_text("utf-8"))
+                if not isinstance(self._index, dict):
+                    self._index = {}
+            except (OSError, ValueError):
+                self._index = {}
+        return self._index
+
+    def _save(self):
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            tmp = self.root / "index.json.tmp"
+            tmp.write_text(json.dumps(self._index, indent=0), "utf-8")
+            os.replace(tmp, self.root / "index.json")
+        except OSError:
+            pass
+
+    def entry(self, key: str) -> dict:
+        with self.lock:
+            return dict(self._load().get(key) or {})
+
+    def _set(self, key, value):
+        with self.lock:
+            idx = self._load()
+            if value is None:
+                idx.pop(key, None)
+            else:
+                idx[key] = value
+            self._save()
+
+    # -- keys / files -------------------------------------------------------
+    @staticmethod
+    def key(rom) -> str:
+        """Stable across moves and renames by this app: the .pkg title ID, else system +
+        file name (without extension)."""
+        if rom.pkg and (rom.pkg.get("title_id") or rom.pkg.get("content_id")):
+            raw = "pkg|" + (rom.pkg.get("content_id") or rom.pkg["title_id"])
+        else:
+            stem = rom.path.stem if rom.path.suffix else rom.path.name
+            raw = f"{rom.system}|{stem.lower()}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+    def path(self, key: str):
+        for ext in (".png", ".gif"):
+            p = self.root / (key + ext)
+            if p.is_file():
+                return p
+        return None
+
+    def store(self, key: str, data: bytes, source: str):
+        """Save image bytes as this key's cover. Returns (path, "") or (None, why)."""
+        blob, ext = normalize_cover(data)
+        if blob is None:
+            return None, ext
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            for old in (".png", ".gif"):
+                (self.root / (key + old)).unlink(missing_ok=True)
+            p = self.root / (key + ext)
+            p.write_bytes(blob)
+        except OSError as e:
+            return None, f"couldn't save the cover: {e}"
+        self._set(key, {"source": source, "time": int(__import__("time").time())})
+        return p, ""
+
+    def remove(self, key: str):
+        """Forget a cover; automatic lookups skip this game until you ask again."""
+        for ext in (".png", ".gif"):
+            try:
+                (self.root / (key + ext)).unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._set(key, {"source": "removed"})
+
+    def note_miss(self, key: str):
+        self._set(key, {"source": "miss", "time": int(__import__("time").time())})
+
+    def recent_miss(self, key: str) -> bool:
+        e = self.entry(key)
+        if e.get("source") == "removed":
+            return True
+        return (e.get("source") == "miss"
+                and __import__("time").time() - e.get("time", 0) < COVER_MISS_DAYS * 86400)
+
+    # -- box-art name lists (GitHub trees API, cached) ----------------------
+    def listing(self, repo: str, fetch=http_get):
+        """Names in libretro-thumbnails/<repo>/Named_Boxarts, cached for COVER_LIST_DAYS.
+        Returns [] when it can't be read (repo missing, rate limit ...)."""
+        import time
+        f = self.root / "lists" / (re.sub(r"[^\w.-]", "_", repo) + ".json")
+        try:
+            data = json.loads(f.read_text("utf-8"))
+            if time.time() - data.get("time", 0) < COVER_LIST_DAYS * 86400:
+                return data.get("names", [])
+        except (OSError, ValueError, AttributeError):
+            pass
+        names = []
+        try:
+            top = fetch(LIBRETRO_TREE.format(repo=repo, sha="master"))
+            sha = None
+            for t in (json.loads(top).get("tree", []) if top else []):
+                if t.get("path") == "Named_Boxarts" and t.get("type") == "tree":
+                    sha = t.get("sha")
+            sub = fetch(LIBRETRO_TREE.format(repo=repo, sha=sha)) if sha else None
+            for t in (json.loads(sub).get("tree", []) if sub else []):
+                p = t.get("path", "")
+                if t.get("type") == "blob" and p.lower().endswith(".png"):
+                    names.append(p[:-4])
+        except CoverOffline:
+            raise
+        except (ValueError, AttributeError, TypeError):
+            names = []
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"time": int(time.time()), "names": names}), "utf-8")
+        except OSError:
+            pass
+        return names
+
+
+def libretro_lookup(system: str, stem: str, region: str = "", fetch=http_get,
+                    cache: CoverCache = None):
+    """Box art from libretro-thumbnails -> (bytes, "libretro: <name>") or (None, why).
+    Raises CoverOffline when no server answers at all."""
+    from urllib.parse import quote
+    repos = LIBRETRO_SYSTEMS.get(system)
+    if not repos:
+        return None, f"no online box art for {system}"
+    tried, state = set(), {"github": True}
+
+    def get(lr, name):
+        if (lr, name) in tried:
+            return None
+        tried.add((lr, name))
+        fname = quote(libretro_name(name))
+        if state["github"]:
+            try:
+                return fetch(LIBRETRO_RAW.format(repo=lr.replace(" ", "_"), name=fname))
+            except CoverOffline:  # GitHub unreachable: use the libretro server from now on
+                state["github"] = False
+        return fetch(LIBRETRO_SITE.format(system=quote(lr), name=fname))
+
+    for lr in repos:
+        for name in cover_names(stem, region):
+            data = get(lr, name)
+            if data and image_kind(data):
+                return data, f"libretro: {name}"
+    if cache is not None:  # no exact name: pick from the list of what exists
+        for lr in repos if state["github"] else ():
+            try:
+                names = cache.listing(lr.replace(" ", "_"), fetch)
+            except CoverOffline:
+                names = []
+            name = best_listed(names, stem, region)
+            if name:
+                data = get(lr, name)
+                if data and image_kind(data):
+                    return data, f"libretro: {name}"
+    return None, "not found in libretro-thumbnails"
+
+
+def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
+               force: bool = False):
+    """Cover for a ROM -> (path or None, message). Looks in the cache first, then the
+    local sources, then online (only if `online`). `force` retries after a miss/removal."""
+    key = cache.key(rom)
+    p = cache.path(key)
+    if p:
+        return p, "saved cover (" + (cache.entry(key).get("source") or "cache") + ")"
+    if cache.recent_miss(key) and not force:
+        e = cache.entry(key)
+        return None, ("cover removed - use Find cover to look again"
+                      if e.get("source") == "removed" else "no cover found earlier")
+    local = local_cover_file(rom.path)
+    if local:
+        try:
+            p, why = cache.store(key, local.read_bytes(), f"file: {local.name}")
+            if p:
+                return p, f"from {local.name}"
+        except OSError:
+            pass
+    if rom.path.suffix.lower() == ".pkg":
+        icon = read_pkg_icon(rom.path)
+        if icon:
+            p, why = cache.store(key, icon, "package icon")
+            if p:
+                return p, "icon stored in the package"
+    if not online:
+        return None, "no cover (turn on online covers, or set one from a file)"
+    try:
+        data, how = libretro_lookup(rom.system, cover_title(rom), rom.region, fetch, cache)
+    except CoverOffline as e:
+        return None, f"offline - couldn't reach the cover server ({e})"
+    if data:
+        p, why = cache.store(key, data, how)
+        return (p, how) if p else (None, why)
+    cache.note_miss(key)
+    return None, how
+
+
+def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=http_get):
+    """Find covers for many ROMs in the background. Posts ("cover_progress", i, n) and
+    finally ("cover_bulk_done", found, total, stopped, offline_message)."""
+    found, offline, stopped = 0, "", False
+    for i, rom in enumerate(roms, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
+        try:
+            p, msg = find_cover(rom, cache, online, fetch)
+        except Exception as e:  # never let one odd file stop the run
+            p, msg = None, str(e)
+        if p:
+            found += 1
+        elif msg.startswith("offline"):
+            offline = msg
+            break
+        q.put(("cover_progress", i, len(roms)))
+    q.put(("cover_bulk_done", found, len(roms), stopped, offline))
+
+
+def run_selftest_covers() -> int:
+    """`<exe> --selftest-covers`: Pillow is bundled and can read, shrink and show a cover
+    (used by the build check). Exit 0 when it works."""
+    try:
+        import io
+        Image = _pil()
+        if Image is None:
+            print("covers: Pillow missing")
+            return 1
+        jpg = io.BytesIO()
+        Image.new("RGB", (900, 1200), (40, 90, 200)).save(jpg, "JPEG")
+        data, ext = normalize_cover(jpg.getvalue())
+        if not data or ext != ".png":
+            print(f"covers: normalize failed ({ext})")
+            return 1
+        cache = CoverCache(Path(tempfile.mkdtemp()))
+        p, why = cache.store("selftest", jpg.getvalue(), "selftest")
+        from PIL import ImageTk
+        root = tk.Tk()
+        root.withdraw()
+        im = Image.open(p)
+        im.thumbnail((226, 296))
+        photo = ImageTk.PhotoImage(im, master=root)
+        size = (photo.width(), photo.height())
+        root.destroy()
+        print(f"covers ok {size[0]}x{size[1]}")
+        return 0 if size == (222, 296) else 1
+    except Exception as e:
+        print(f"covers: {e.__class__.__name__}: {e}")
+        return 1
+
+
 def load_config() -> dict:
     try:
         return json.loads(CONFIG_FILE.read_text())
@@ -2509,7 +3038,7 @@ class App(tk.Tk):
             self.iconphoto(True, self._icon)
         except Exception:
             pass
-        self.geometry("1220x760")
+        self.geometry("1440x860")
         self.minsize(1000, 600)
         self.cfg = load_config()
         self.q = queue.Queue()
@@ -2521,6 +3050,8 @@ class App(tk.Tk):
         self._search_job = None
         self._last_mode = "move"
         self._card_key, self._card_cache = None, None
+        self.covers = CoverCache()
+        self._cover_gen, self._cover_job, self._cover_img = 0, None, None
         self._setup_style()
         self._build_ui()
         self._on_profile_change(initial=True)
@@ -2697,6 +3228,10 @@ class App(tk.Tk):
             fill="x", pady=(8, 0))
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
+        cov = ttk.Frame(paned, style="Card.TFrame", padding=10)
+        paned.add(cov, weight=0)
+        self._build_cover_panel(cov)
+
         self.menu = tk.Menu(self, tearoff=0)
         self.menu.add_command(label="Assign system...", command=self.assign_system)
         self.menu.add_command(label="Show in folder", command=self.show_in_folder)
@@ -2708,6 +3243,10 @@ class App(tk.Tk):
                           ("verify", "Switch: verify"), ("info", "Switch: show info")):
             self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
         self.menu.add_separator()
+        self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
+        self.menu.add_command(label="Find cover", command=self.find_cover_now)
+        self.menu.add_command(label="Remove cover", command=self.remove_cover)
+        self.menu.add_separator()
         self.menu.add_command(label="Remove from list", command=self.remove_selected)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(ev, self._on_right_click)
@@ -2716,7 +3255,8 @@ class App(tk.Tk):
 
         # options + actions
         bottom = ttk.Frame(outer, style="Card.TFrame", padding=14)
-        bottom.pack(fill="x", pady=(10, 0))
+        # packed before the list so a short window shrinks the list, not the Organize bar
+        bottom.pack(side="bottom", fill="x", pady=(10, 0), before=paned)
         opts = ttk.Frame(bottom, style="Card.TFrame")
         opts.pack(fill="x")
         self.mode_var = tk.StringVar(value=self.cfg.get("mode", "move"))
@@ -2794,6 +3334,180 @@ class App(tk.Tk):
         self.dup_btn.pack(side="right", padx=8)
         ttk.Button(foot, text="Check SD card", command=self.check_card).pack(side="right")
 
+    COVER_W = 230  # width of the cover panel; the picture uses the height that's free
+
+    def _build_cover_panel(self, cov):
+        ttk.Label(cov, text="Cover", style="Section.TLabel").pack(side="top", anchor="w",
+                                                                  pady=(0, 6))
+        # packed bottom-up so the buttons always show and the picture takes what's left
+        ttk.Label(cov, text="From libretro-thumbnails; each is saved on this PC.",
+                  style="CardMuted.TLabel", wraplength=self.COVER_W).pack(side="bottom", anchor="w")
+        self.covers_online_var = tk.BooleanVar(value=self.cfg.get("covers_online", False))
+        ttk.Checkbutton(cov, text="Look up covers online", variable=self.covers_online_var,
+                        style="Card.TCheckbutton").pack(side="bottom", anchor="w", pady=(10, 0))
+        row2 = ttk.Frame(cov, style="Card.TFrame")
+        row2.pack(side="bottom", fill="x", pady=(6, 0))
+        ttk.Button(row2, text="Find cover", command=self.find_cover_now).pack(side="left")
+        self.covers_all_btn = ttk.Button(row2, text="Covers for list", command=self.get_all_covers)
+        self.covers_all_btn.pack(side="left", padx=(6, 0))
+        row = ttk.Frame(cov, style="Card.TFrame")
+        row.pack(side="bottom", fill="x")
+        ttk.Button(row, text="Set from file...", command=self.set_cover_from_file
+                   ).pack(side="left")
+        ttk.Button(row, text="Remove", command=self.remove_cover).pack(side="left", padx=(6, 0))
+        self.cover_title_var = tk.StringVar()
+        self.cover_src_var = tk.StringVar()
+        ttk.Label(cov, textvariable=self.cover_src_var, style="CardMuted.TLabel",
+                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(2, 8))
+        ttk.Label(cov, textvariable=self.cover_title_var, style="Section.TLabel",
+                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(8, 0))
+        self.cover_box = tk.Frame(cov, width=self.COVER_W, height=120, bg="#eef0f6",
+                                  highlightthickness=1, highlightbackground=BORDER)
+        self.cover_box.pack(side="top", fill="both", expand=True)
+        self.cover_box.pack_propagate(False)
+        self.cover_label = tk.Label(self.cover_box, bg="#eef0f6", fg=MUTED, font=(FONT, 10),
+                                    text="Select a game", wraplength=self.COVER_W - 20)
+        self.cover_label.pack(fill="both", expand=True)
+        self._cover_path, self._cover_size, self._resize_job = None, None, None
+        self.cover_box.bind("<Configure>", self._on_cover_resize)
+
+    def _on_cover_resize(self, e):
+        size = (e.width, e.height)
+        if self._cover_path and size != self._cover_size:
+            if self._resize_job:
+                self.after_cancel(self._resize_job)
+            self._resize_job = self.after(120, lambda: self._display_cover(
+                self._cover_path, self.cover_src_var.get()))
+
+    # ---- covers -----------------------------------------------------------
+    def _cover_rom(self, quiet=False):
+        sel = self._selected_roms()
+        if len(sel) != 1:
+            if not quiet:
+                messagebox.showinfo(APP_NAME, "Select one game first.")
+            return None
+        return sel[0]
+
+    def _display_cover(self, path, text=""):
+        self._cover_img, self._cover_path, self._resize_job = None, path, None
+        if path:
+            try:
+                self._cover_img = self._load_cover_image(path)
+            except Exception as e:
+                text = f"couldn't show the cover ({e.__class__.__name__})"
+        if self._cover_img is not None:
+            self.cover_label.config(image=self._cover_img, text="")
+        else:
+            self.cover_label.config(image="", text="No cover")
+        self.cover_src_var.set(text)
+
+    def _load_cover_image(self, path):
+        self.cover_box.update_idletasks()
+        self._cover_size = (self.cover_box.winfo_width(), self.cover_box.winfo_height())
+        w, h = max(self._cover_size[0] - 6, 60), max(self._cover_size[1] - 6, 60)
+        Image = _pil()
+        if Image is not None:
+            from PIL import ImageTk
+            im = Image.open(path)
+            im.thumbnail((w, h))
+            return ImageTk.PhotoImage(im)
+        img = tk.PhotoImage(file=str(path))  # PNG / GIF without Pillow
+        f = max(1, math.ceil(max(img.width() / w, img.height() / h)))
+        return img.subsample(f) if f > 1 else img
+
+    def _show_cover(self, rom=None, force=False):
+        """Show the selected game's cover; looks it up in the background if needed."""
+        self._cover_gen += 1
+        gen = self._cover_gen
+        if self._cover_job:
+            self.after_cancel(self._cover_job)
+            self._cover_job = None
+        if rom is None:
+            self.cover_title_var.set("")
+            self._display_cover(None, "")
+            self.cover_label.config(text="Select a game")
+            return
+        self.cover_title_var.set(cover_title(rom))
+        key = self.covers.key(rom)
+        p = self.covers.path(key)
+        if p and not force:
+            self._display_cover(p, "Saved cover (" + (self.covers.entry(key).get("source")
+                                                       or "cache") + ")")
+            return
+        self.cover_label.config(image="", text="Looking for a cover...")
+        self.cover_src_var.set("")
+        online = self.covers_online_var.get()
+
+        def work():
+            try:
+                p, msg = find_cover(rom, self.covers, online, force=force)
+            except Exception as e:
+                p, msg = None, f"cover lookup failed: {e}"
+            self.q.put(("cover_found", gen, p, msg))
+
+        # wait a moment so arrowing through the list doesn't start a lookup per row
+        self._cover_job = self.after(
+            150, lambda: threading.Thread(target=work, daemon=True).start())
+
+    def set_cover_from_file(self):
+        rom = self._cover_rom()
+        if not rom:
+            return
+        f = filedialog.askopenfilename(
+            title="Choose a cover image", initialdir=str(rom.path.parent),
+            filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("All files", "*.*")])
+        if not f:
+            return
+        try:
+            data = Path(f).read_bytes()
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't read the image:\n{e}")
+            return
+        p, why = self.covers.store(self.covers.key(rom), data, "set by you")
+        if not p:
+            messagebox.showerror(APP_NAME, f"Couldn't use that image: {why}")
+            return
+        self._show_cover(rom)
+
+    def remove_cover(self):
+        rom = self._cover_rom()
+        if rom:
+            self.covers.remove(self.covers.key(rom))
+            self._show_cover(rom)
+
+    def find_cover_now(self):
+        rom = self._cover_rom()
+        if not rom:
+            return
+        if not self.covers_online_var.get():
+            if messagebox.askyesno(APP_NAME, "Online covers are off.\n\nTurn them on and look "
+                                   "this game up in libretro-thumbnails?\n(Covers are saved on "
+                                   "this PC, so each one is downloaded only once.)"):
+                self.covers_online_var.set(True)
+        key = self.covers.key(rom)
+        if self.covers.path(key):
+            self._show_cover(rom)
+            self.cover_src_var.set(self.cover_src_var.get() + " - press Remove first to look "
+                                   "for a different one")
+            return
+        self._show_cover(rom, force=True)
+
+    def get_all_covers(self):
+        if self.busy:
+            return
+        roms = [self.by_uid[int(i)] for i in self.tree.get_children() if int(i) in self.by_uid]
+        if not roms:
+            messagebox.showinfo(APP_NAME, "Scan a folder first.")
+            return
+        online = self.covers_online_var.get()
+        if not online and not messagebox.askyesno(
+                APP_NAME, "Online covers are off, so only covers next to your ROMs and icons "
+                "inside PS4 / PS5 packages will be found.\n\nContinue?"):
+            return
+        self._set_busy(True, f"Looking for covers for {len(roms):,} game(s)...")
+        threading.Thread(target=cover_worker, args=(roms, self.covers, online, self.q, self.cancel),
+                         daemon=True).start()
+
     # ---- small helpers ----------------------------------------------------
     def _browse(self, var):
         d = filedialog.askdirectory(initialdir=var.get() or str(Path.home()))
@@ -2821,7 +3535,8 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn,
+                  self.covers_all_btn):
             b.config(state=state)
         self.progress.stop()
         self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",
@@ -3234,8 +3949,10 @@ class App(tk.Tk):
             if r.pkg and r.pkg.get("content_id"):
                 text += f"  (content ID {r.pkg['content_id']})"
             self.detail_var.set(text)
+            self._show_cover(r)
         else:
             self.detail_var.set(f"{len(sel)} ROMs selected" if sel else "")
+            self._show_cover(None)
 
     # ---- actions: list editing -------------------------------------------
     def assign_system(self):
@@ -3900,6 +4617,21 @@ class App(tk.Tk):
                                  value=(i - 1) * 100 + (pct or 0))
             self.status_var.set(f"{step} {i:,}/{total:,}: {name}"
                                 + (f" - {pct:.0f}%" if pct is not None else ""))
+        elif kind == "cover_found":
+            _, gen, p, msg = msg
+            if gen == self._cover_gen:
+                self._display_cover(p, msg[:1].upper() + msg[1:])
+        elif kind == "cover_progress":
+            self._set_progress(msg[1], msg[2], "Covers:")
+        elif kind == "cover_bulk_done":
+            _, found, total, stopped, offline = msg
+            text = (("Stopped. " if stopped else "") + f"Covers: {found:,} of {total:,} game(s) "
+                    "have one.")
+            self._set_busy(False, text + (" " + offline[:1].upper() + offline[1:]
+                                          if offline else ""))
+            rom = self._cover_rom(quiet=True)
+            if rom:
+                self._show_cover(rom)
         elif kind == "nsz_done":
             self._nsz_done(*msg[1:])
         elif kind == "nsz_installed":
@@ -3938,7 +4670,8 @@ class App(tk.Tk):
                "saves": self.saves_var.get(), "deep": self.deep_var.get(),
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
-               "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get()}
+               "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
+               "covers_online": self.covers_online_var.get()}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):
@@ -3961,4 +4694,6 @@ if __name__ == "__main__":
         sys.exit(run_bundled_nsz(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "--selftest-worker":
         sys.exit(run_selftest_worker())
+    if len(sys.argv) > 1 and sys.argv[1] == "--selftest-covers":
+        sys.exit(run_selftest_covers())
     App().mainloop()
