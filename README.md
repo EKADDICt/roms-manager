@@ -15,6 +15,22 @@ Nt mini Noir v2, Super Nt (jailbreak layouts), and Generic folders (Manufacturer
 - Move or copy, duplicate handling, saves follow ROMs (Pocket, SC64, SD2SNES sidecars)
 - Stop button; Undo (JSON log); SD card check per device; sidebar grouped by manufacturer
 
+## PlayStation packages (.pkg): PS4, PS5, PS3, PS Vita, PSP
+- `.pkg` files are identified by their header, not the extension: `\x7FCNT` (PS4 / PS5),
+  `\x7FFIH` (PS5 dev packages wrapping a CNT), `\x7FPKG` (PS3 / PSP / Vita). Other `.pkg`
+  files (e.g. macOS installers) stay Unknown.
+- Read in the clear only, nothing is decrypted: content ID, title ID (CUSA / PPSA / NPUB /
+  PCSx...), type (Game / Update / DLC / App) from PARAM.SFO's CATEGORY, PS5 param.json or the
+  header's content type, and title + version where PARAM.SFO / param.json is unencrypted
+  (PS4 / PS5). PS3 / Vita PARAM.SFO is inside the encrypted body, so those show ID and type only.
+- PS5 vs PS4: PPSA / CUSA title ID, then param.json vs PARAM.SFO, then content type 0x20.
+- Region comes from the content ID (UP = USA, EP = Europe, JP = Japan, HP = Asia, KP = Korea).
+- Generic folders: **System / Release type** sorts them into Games / Updates / DLC / Apps; A-Z
+  uses the game title. Optional **Rename PlayStation .pkg files** (shown once packages are found)
+  names them `Title [CUSA01234] [Update] [v01.05].pkg`; Undo restores the old names.
+- Details bar and CSV export show title, title ID, content ID, type and version; search
+  matches titles and IDs too.
+
 ## Nintendo Switch: NSZ / XCZ (via nsz)
 Compress NSP/XCI to NSZ/XCZ and back, verify, and show info, using
 [nsz](https://github.com/nicoboss/nsz) (`python -m pip install nsz`, or the **Install nsz** button).
@@ -71,7 +87,7 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. nsz is tested with a stand-in program that speaks its
@@ -80,4 +96,6 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 - Folder names N64/NES/ChannelF/64DD (SC64) are my choice; stock names GBC, snes_rom, smsPlus64.
 - Stock SD2SNES save location unverified: only saves beside the ROM are moved.
 - PC Engine CD detection reads the first 4 files listed by a .cue; otherwise use Assign system.
+- PS4 / PS5 / PS3 / Vita packages are tested with synthetic headers only (no real packages);
+  PS5 detection rules and the FIH layout come from public docs and are unverified on real files.
 - 64DD IPL installer and boxart/metadata packs are not handled. .rar extraction untested.

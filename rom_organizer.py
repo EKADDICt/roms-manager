@@ -114,7 +114,8 @@ EXT_TO_SYSTEM = {
 }
 # Extensions that don't identify a system on their own.
 AMBIGUOUS_EXT = {".zip", ".7z", ".rar", ".iso", ".bin", ".cue", ".chd",
-                 ".img", ".gdi", ".cdi", ".rom", ".dsk"}
+                 ".img", ".gdi", ".cdi", ".rom", ".dsk",
+                 ".pkg"}  # PS3 / PS4 / PS5 / Vita / PSP packages: told apart by header
 
 _ALIAS_SOURCES = {
     "Nintendo NES": ["nes", "famicom", "nintendoentertainmentsystem"],
@@ -139,6 +140,10 @@ _ALIAS_SOURCES = {
     "Sony PlayStation": ["psx", "ps1", "psone", "playstation", "sonyplaystation"],
     "Sony PlayStation 2": ["ps2", "playstation2", "sonyplaystation2"],
     "Sony PSP": ["psp", "playstationportable", "sonypsp"],
+    "Sony PlayStation 3": ["ps3", "playstation3", "sonyplaystation3"],
+    "Sony PlayStation 4": ["ps4", "playstation4", "sonyplaystation4", "orbis"],
+    "Sony PlayStation 5": ["ps5", "playstation5", "sonyplaystation5", "prospero"],
+    "Sony PS Vita": ["psvita", "vita", "psv", "playstationvita", "sonypsvita"],
     "TurboGrafx-16": ["pcengine", "turbografx16", "turbografx", "tg16", "pce"],
     "TurboGrafx-CD": ["pcenginecd", "turbografxcd", "turbografx16cd", "tgcd", "pcecd",
                       "supercdrom2", "cdrom2", "pcenginecdrom2", "tg16cd"],
@@ -173,7 +178,8 @@ _MAKER_SOURCES = {
                  "Nintendo Switch", "Pokemon Mini"],
     "Sega": ["Sega Genesis", "Sega 32X", "Sega Master System", "Sega Game Gear",
              "Sega SG-1000", "Sega CD", "Sega Saturn", "Sega Dreamcast"],
-    "Sony": ["Sony PlayStation", "Sony PlayStation 2", "Sony PSP"],
+    "Sony": ["Sony PlayStation", "Sony PlayStation 2", "Sony PlayStation 3",
+             "Sony PlayStation 4", "Sony PlayStation 5", "Sony PSP", "Sony PS Vita"],
     "NEC": ["TurboGrafx-16", "TurboGrafx-CD"],
     "Atari": ["Atari 2600", "Atari 5200", "Atari 7800", "Atari Lynx", "Atari Jaguar"],
     "SNK": ["Neo Geo", "Neo Geo Pocket", "Neo Geo Pocket Color"],
@@ -390,6 +396,7 @@ class Rom:
     hdr: str = ""   # NES header kind: "nes2", "ines" or "bad"
     how: str = ""   # how the system was identified (Header, Extension, ...)
     note: str = ""  # detail about the identification
+    pkg: dict = None  # PlayStation .pkg metadata (read_pkg), None for other files
 
 
 def safe(name: str) -> str:
@@ -644,6 +651,270 @@ def sniff_container(head: bytes):
     return None
 
 
+# --------------------------------------------------------------------------
+# PlayStation packages (.pkg): PS4 / PS5 and PS3 / PSP / PS Vita
+# Only what is stored in the clear is read (header, entry table, PARAM.SFO,
+# param.json). Nothing is decrypted.
+# --------------------------------------------------------------------------
+PKG_MAGIC_CNT = b"\x7fCNT"  # PS4 and PS5 packages
+PKG_MAGIC_FIH = b"\x7fFIH"  # PS5 package with an outer image header (debug / dev builds)
+PKG_MAGIC_PS3 = b"\x7fPKG"  # PS3, PSP and PS Vita packages
+PKG_MAGICS = (PKG_MAGIC_CNT, PKG_MAGIC_FIH, PKG_MAGIC_PS3)
+PS3, PS4, PS5, VITA, PSP = ("Sony PlayStation 3", "Sony PlayStation 4", "Sony PlayStation 5",
+                            "Sony PS Vita", "Sony PSP")
+PKG_SYSTEMS = (PS3, PS4, PS5, VITA)
+_PKG_SFO_ID, _PKG_JSON_ID = 0x1000, 0x2000      # entry ids of PARAM.SFO and param.json
+_PKG_ENC = 0x80000000                           # entry flag: data is encrypted
+_PKG_MAX_ENTRIES, _PKG_MAX_BLOB = 4096, 1 << 20
+_CNT_TYPES = {0x1A: "Game", 0x1B: "DLC", 0x1C: "DLC", 0x1E: "Update", 0x20: "Game"}
+_CNT_PS5_TYPES = {0x20}
+_CNT_PATCH_FLAGS = 0x00100000 | 0x01000000 | 0x20000000 | 0x40000000
+# PS3 / PSP / Vita header content types (metadata id 2) -> (kind, system or None)
+_PS3_TYPES = {
+    0x04: ("Game data", None), 0x05: ("Game", None), 0x06: ("Game", None),
+    0x07: ("Game", None), 0x09: ("Theme", None), 0x0A: ("App", None),
+    0x0B: ("License", None), 0x0C: ("App", None), 0x0D: ("Other", None),
+    0x0E: ("Game", PSP), 0x0F: ("Game", None), 0x10: ("Game", None),
+    0x12: ("Game", PS3), 0x14: ("Game", None),
+    0x15: ("Game", VITA), 0x16: ("DLC", VITA), 0x17: ("Other", VITA),
+    0x18: ("App", VITA), 0x1D: ("App", VITA), 0x1F: ("Theme", VITA),
+}
+PKG_KIND_FOLDERS = {"Game": "Games", "Update": "Updates", "DLC": "DLC", "App": "Apps",
+                    "Theme": "Themes", "License": "Licenses", "Game data": "Game data",
+                    "Other": "Other"}
+_CID_REGIONS = {"U": "USA", "E": "Europe", "J": "Japan", "H": "Asia", "K": "Korea"}
+_CID_RE = re.compile(r"[A-Z]{2}\d{4}-([A-Z]{4}\d{5})_\d{2}-[A-Z0-9]{16}")
+
+
+def _be(b: bytes, off: int, n: int) -> int:
+    return int.from_bytes(b[off:off + n], "big")
+
+
+def _read_at(f, off: int, n: int) -> bytes:
+    f.seek(off)
+    return f.read(n)
+
+
+def parse_sfo(data: bytes) -> dict:
+    """PARAM.SFO key/value pairs (strings and integers). Returns {} if malformed."""
+    if len(data) < 20 or data[:4] != b"\x00PSF":
+        return {}
+    keys = int.from_bytes(data[8:12], "little")
+    vals = int.from_bytes(data[12:16], "little")
+    count = min(int.from_bytes(data[16:20], "little"), 256)
+    out = {}
+    for i in range(count):
+        e = 20 + i * 16
+        if e + 16 > len(data):
+            break
+        k_off = int.from_bytes(data[e:e + 2], "little")
+        fmt = int.from_bytes(data[e + 2:e + 4], "little")
+        length = int.from_bytes(data[e + 4:e + 8], "little")
+        d_off = int.from_bytes(data[e + 12:e + 16], "little")
+        k_end = data.find(b"\x00", keys + k_off)
+        if k_end < 0:
+            continue
+        key = data[keys + k_off:k_end].decode("ascii", "ignore")
+        raw = data[vals + d_off:vals + d_off + length]
+        if fmt == 0x0404:
+            out[key] = int.from_bytes(raw[:4], "little")
+        elif fmt in (0x0004, 0x0204):
+            out[key] = raw.split(b"\x00", 1)[0].decode("utf-8", "replace").strip()
+    return out
+
+
+def _clean_cid(raw: bytes) -> str:
+    cid = raw.split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+    return cid if _CID_RE.fullmatch(cid) else ""
+
+
+def _kind_from_category(cat: str) -> str:
+    cat = cat.strip()
+    if cat.startswith("gp"):
+        return "Update"
+    if cat == "ac":
+        return "DLC"
+    if cat in ("gd", "gdO", "gd0", "gc"):
+        return "Game"
+    if cat.startswith("gd"):
+        return "App"
+    return ""
+
+
+def _title_from_json(js: dict) -> str:
+    loc = js.get("localizedParameters") or {}
+    if not isinstance(loc, dict):
+        return ""
+    for lang in (loc.get("defaultLanguage"), "en-US", "en-GB"):
+        v = loc.get(lang) if isinstance(lang, str) else None
+        if isinstance(v, dict) and v.get("titleName"):
+            return str(v["titleName"]).strip()
+    for v in loc.values():
+        if isinstance(v, dict) and v.get("titleName"):
+            return str(v["titleName"]).strip()
+    return ""
+
+
+def _parse_cnt(f, base: int, size: int, info: dict):
+    """PS4 / PS5 metadata container at `base`: header + clear entries."""
+    h = _read_at(f, base, 0x80)
+    if len(h) < 0x80 or h[:4] != PKG_MAGIC_CNT:
+        return
+    info["content_id"] = info.get("content_id") or _clean_cid(h[0x40:0x64])
+    ctype, flags = _be(h, 0x74, 4), _be(h, 0x78, 4)
+    info["content_type"] = ctype
+    count, table = min(_be(h, 0x10, 4), _PKG_MAX_ENTRIES), _be(h, 0x18, 4)
+    entries = {}
+    raw = _read_at(f, base + table, count * 32) if table else b""
+    for i in range(len(raw) // 32):
+        e = raw[i * 32:(i + 1) * 32]
+        eid, flags1, off, length = _be(e, 0, 4), _be(e, 8, 4), _be(e, 16, 4), _be(e, 20, 4)
+        if eid in (_PKG_SFO_ID, _PKG_JSON_ID) and not flags1 & _PKG_ENC:
+            entries[eid] = (off, length)
+    sfo, js = {}, {}
+    if _PKG_SFO_ID in entries:
+        off, length = entries[_PKG_SFO_ID]
+        if 0 < length <= _PKG_MAX_BLOB and base + off + length <= size:
+            sfo = parse_sfo(_read_at(f, base + off, length))
+    if _PKG_JSON_ID in entries:
+        off, length = entries[_PKG_JSON_ID]
+        if 0 < length <= _PKG_MAX_BLOB and base + off + length <= size:
+            try:
+                js = json.loads(_read_at(f, base + off, length).rstrip(b"\x00").decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                js = {}
+            if not isinstance(js, dict):
+                js = {}
+    if sfo:
+        info["title"] = sfo.get("TITLE", "") or info.get("title", "")
+        info["title_id"] = sfo.get("TITLE_ID", "") or info.get("title_id", "")
+        info["content_id"] = _clean_cid(sfo.get("CONTENT_ID", "").encode()) or info["content_id"]
+        info["version"] = sfo.get("APP_VER", "") or sfo.get("VERSION", "")
+        info["category"] = sfo.get("CATEGORY", "")
+        info["kind"] = _kind_from_category(info["category"])
+        info["param"] = "PARAM.SFO"
+    if js:
+        info["title"] = info.get("title") or _title_from_json(js)
+        info["title_id"] = info.get("title_id") or str(js.get("titleId", "")).strip()
+        cid = _clean_cid(str(js.get("contentId", "")).encode())
+        info["content_id"] = info.get("content_id") or cid
+        info["version"] = info.get("version") or str(js.get("contentVersion", "")
+                                                      or js.get("masterVersion", "")).strip()
+        cat = js.get("applicationCategoryType")
+        if not info.get("kind") and isinstance(cat, int) and cat != 0:
+            info["kind"] = "App"
+        info["param"] = "param.json"
+    if not info.get("kind"):
+        kind = _CNT_TYPES.get(ctype, "")
+        if kind == "Game" and flags & _CNT_PATCH_FLAGS:
+            kind = "Update"
+        info["kind"] = kind
+    # PS5 or PS4: title id prefix first, then the param file, then the content type
+    tid = info.get("title_id", "")
+    if tid.startswith("PPSA"):
+        info["system"] = PS5
+    elif tid.startswith("CUSA"):
+        info["system"] = PS4
+    elif js and not sfo:
+        info["system"] = PS5
+    elif ctype in _CNT_PS5_TYPES:
+        info["system"] = PS5
+
+
+def _parse_ps3(f, h: bytes, info: dict):
+    """PS3 / PSP / PS Vita package: header and the clear metadata block."""
+    info["content_id"] = _clean_cid(h[0x30:0x54])
+    pkg_type = _be(h, 6, 2)
+    info["system"] = PS3 if pkg_type == 1 else PSP
+    m_off, m_count = _be(h, 8, 4), min(_be(h, 0x0C, 4), 64)
+    data = _read_at(f, m_off, 0x400) if m_off else b""
+    pos = 0
+    for _ in range(m_count):
+        if pos + 8 > len(data):
+            break
+        mid, msize = _be(data, pos, 4), _be(data, pos + 4, 4)
+        if mid == 2 and msize >= 4:
+            ctype = _be(data, pos + 8, 4)
+            info["content_type"] = ctype
+            kind, system = _PS3_TYPES.get(ctype, ("", None))
+            info["kind"] = kind
+            if system and not (system == PS3 and pkg_type != 1):
+                info["system"] = system
+            break
+        pos += 8 + msize
+    tid = info.get("title_id", "")
+    if pkg_type != 1 and tid.startswith("PCS"):
+        info["system"] = VITA
+
+
+def read_pkg(path: Path):
+    """Metadata of a PlayStation .pkg -> dict or None if it isn't one.
+
+    Keys: system, format, content_id, title_id, kind, title, version, region.
+    """
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            return read_pkg_file(f, size)
+    except OSError:
+        return None
+
+
+def read_pkg_file(f, size: int):
+    h = _read_at(f, 0, 0x100)
+    magic = h[:4]
+    if magic not in PKG_MAGICS or len(h) < 0x80:
+        return None
+    info = {"system": PS4, "content_id": "", "title_id": "", "kind": "", "title": "",
+            "version": "", "region": ""}
+    try:
+        if magic == PKG_MAGIC_PS3:
+            m = _CID_RE.fullmatch(_clean_cid(h[0x30:0x54]))
+            info["title_id"] = m.group(1) if m else ""
+            _parse_ps3(f, h, info)
+        elif magic == PKG_MAGIC_FIH:
+            cnt = int.from_bytes(h[0x58:0x60], "little")
+            if 0 < cnt < size:
+                _parse_cnt(f, cnt, size, info)
+            info["system"] = PS5
+        else:
+            _parse_cnt(f, 0, size, info)
+    except (OSError, ValueError, OverflowError):
+        pass
+    m = _CID_RE.fullmatch(info.get("content_id") or "")
+    if m and not info.get("title_id"):
+        info["title_id"] = m.group(1)
+    if m:
+        info["region"] = _CID_REGIONS.get(m.group(0)[0], "")
+    short = {PS3: "PS3", PS4: "PS4", PS5: "PS5", VITA: "PS Vita", PSP: "PSP"}[info["system"]]
+    info["format"] = f"{short} package"
+    return info
+
+
+def pkg_note(info: dict) -> str:
+    """One line for the details bar: 'PS4 package: Game, CUSA00001, v01.00, "Title"'."""
+    bits = [b for b in (info.get("kind"), info.get("title_id"),
+                        f"v{info['version']}" if info.get("version") else "") if b]
+    note = info["format"] + (": " + ", ".join(bits) if bits else "")
+    if info.get("title"):
+        note += f' - "{info["title"]}"'
+    return note
+
+
+def pkg_file_name(info: dict, ext: str = ".pkg") -> str:
+    """'Title [CUSA00001] [Update] [v01.05].pkg' or "" when the title isn't readable."""
+    title = re.sub(r"\s+", " ", info.get("title") or "").strip()
+    if not title:
+        return ""
+    tags = [info.get("title_id")]
+    if info.get("kind") and info["kind"] != "Game":
+        tags.append(info["kind"])
+    if info.get("version"):
+        tags.append("v" + info["version"])
+    name = title + "".join(f" [{t}]" for t in tags if t)
+    return safe(name)[:180] + ext
+
+
 def sniff_chd(f):
     """CHD metadata: GD-ROM => Dreamcast, DVD => PS2 / GameCube / Wii."""
     f.seek(0)
@@ -765,6 +1036,9 @@ def sniff_path(path: Path):
         tsize = target.stat().st_size
         with open(target, "rb") as f:
             head = f.read(0x10200)
+            if head[:4] in PKG_MAGICS:
+                info = read_pkg_file(f, tsize)
+                return ([info["system"]], pkg_note(info), "Header") if info else None
             res = None
             if (ext == ".cue" or target.suffix.lower() in _DISC_EXTS) and _PCECD_SIG in head:
                 res = (["TurboGrafx-CD"], "PC Engine CD-ROM system header")
@@ -935,6 +1209,10 @@ def scan_folder(root: Path, recursive: bool, progress=lambda n: None, deep: bool
         if p.suffix.lower() not in known and how not in ("Header", "Archive"):
             continue
         rom = Rom(p, system, size, parse_region(p.name), comps, how=how, note=note)
+        if deep and how == "Header" and p.suffix.lower() == ".pkg":
+            rom.pkg = read_pkg(p)
+            if rom.pkg and rom.pkg.get("region"):  # the content ID's region is authoritative
+                rom.region = rom.pkg["region"]
         if p.suffix.lower() == ".nes":
             rom.hdr = nes_header(p)
         elif system == "Nintendo 64" and p.suffix.lower() not in ARCHIVE_EXT:
@@ -1050,8 +1328,22 @@ def read_card(root):
     return info
 
 
+def sort_name(rom) -> str:
+    """Name used for A-Z folders: a package's own title, else the file name."""
+    info = getattr(rom, "pkg", None)
+    return (info or {}).get("title") or rom.path.stem
+
+
+def rom_release_type(rom) -> str:
+    """Release-type folder: Games / Updates / DLC... for packages, else from the name tags."""
+    info = getattr(rom, "pkg", None)
+    if info and info.get("kind"):
+        return PKG_KIND_FOLDERS.get(info["kind"], "Other")
+    return release_type(rom.path.stem)
+
+
 def name_prefix(rom: Rom, n: int = 3) -> str:
-    t = re.sub(r"[^A-Za-z0-9]", "", rom.path.stem)[:n]
+    t = re.sub(r"[^A-Za-z0-9]", "", sort_name(rom))[:n]
     return (t[:1].upper() + t[1:].lower()) or "_"
 
 
@@ -1059,11 +1351,12 @@ class Planner:
     """Decides where every ROM goes for the chosen device profile."""
 
     def __init__(self, profile, structure, dup_policy, card, roms, game_folders=False,
-                 extract=False, by_maker=False):
+                 extract=False, by_maker=False, rename_pkg=False):
         self.profile, self.structure, self.dup_policy = profile, structure, dup_policy
         self.game_folders = game_folders
         self.extract = extract  # archives get unpacked, so they are not a problem
         self.by_maker = by_maker  # Generic profile: Manufacturer / System / ...
+        self.rename_pkg = rename_pkg  # PlayStation .pkg -> 'Title [ID] [Type] [vX].pkg'
         self.card = card or {"is_card": False, "platforms": set(), "exts": {}, "cores": [],
                              "dirs": [], "exists": False}
         self.limit = limit_for(profile)
@@ -1086,7 +1379,7 @@ class Planner:
             for items in groups.values():
                 if len(items) <= self.limit:
                     continue
-                items.sort(key=lambda r: r.path.stem.lower())
+                items.sort(key=lambda r: sort_name(r).lower())
                 parts = math.ceil(len(items) / self.limit)
                 size = math.ceil(len(items) / parts)
                 chunks = [items[i:i + size] for i in range(0, len(items), size)]
@@ -1135,17 +1428,24 @@ class Planner:
     def _base_sub(self, rom, key):
         s = self.structure
         if s in (SUB_REGION_AZ, STRUCT_REGION_AZ):
-            return f"{self._region_dir(rom)}/{letter_of(rom.path.stem)}"
+            return f"{self._region_dir(rom)}/{letter_of(sort_name(rom))}"
         if s in (SUB_GROUPS, STRUCT_GROUPS):
-            return letter_group(rom.path.stem)
+            return letter_group(sort_name(rom))
         if s in (SUB_TYPE, STRUCT_TYPE):
-            return release_type(rom.path.stem)
+            return rom_release_type(rom)
         if s in (SUB_REGION, STRUCT_REGION):
             return self._region_dir(rom)
         if s in (SUB_AZ, STRUCT_AZ) or (
                 s == SUB_AUTO and self.limit and self.counts[key] > self.limit):
-            return letter_of(rom.path.stem)
+            return letter_of(sort_name(rom))
         return None
+
+    def file_name(self, rom):
+        """Name the file gets at its destination."""
+        info = getattr(rom, "pkg", None)
+        if self.rename_pkg and info and not rom.companions:
+            return pkg_file_name(info, rom.path.suffix.lower()) or rom.path.name
+        return rom.path.name
 
     def rel_dir(self, rom):
         """Folder (relative to the library / SD root) or None to skip."""
@@ -1534,7 +1834,8 @@ def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_
                     protect_top=False, saves_dirs=False, extract=False, delete_archive=False,
                     cancel=None):
     log, errors, skipped, total, stopped = [], [], 0, len(plan), False
-    for i, (rom, rel) in enumerate(plan, 1):
+    for i, (rom, rel, *rest) in enumerate(plan, 1):
+        name = rest[0] if rest else rom.path.name  # (rom, rel[, new file name])
         if cancel is not None and cancel.is_set():
             stopped = True  # finish cleanly: everything done so far stays undoable
             break
@@ -1558,7 +1859,7 @@ def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_
                 folder = unique_dir(folder)
                 pairs = [(f, folder / f.name) for f in [rom.path] + rom.companions]
             else:
-                dst = target_dir / rom.path.name
+                dst = target_dir / name
                 if dst == rom.path:
                     skipped += 1
                     continue
@@ -2426,6 +2727,7 @@ class App(tk.Tk):
         self.pergame_var = tk.BooleanVar(value=self.cfg.get("pergame", False))
         self.maker_var = tk.BooleanVar(value=self.cfg.get("maker", True))
         self.savedirs_var = tk.BooleanVar(value=self.cfg.get("savedirs", False))
+        self.pkgname_var = tk.BooleanVar(value=self.cfg.get("pkgname", False))
         if self.dup_var.get() not in DUP_OPTIONS:
             self.dup_var.set(DUP_KEEP)
         ttk.Label(opts, text="Action", style="Card.TLabel").pack(side="left")
@@ -2449,12 +2751,21 @@ class App(tk.Tk):
                                            variable=self.maker_var, style="Card.TCheckbutton")
         self.maker_check.pack(side="left", padx=(16, 0))
         self.maker_var.trace_add("write", lambda *a: self._schedule_refresh())
+        self.pkgname_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.saves_check = ttk.Checkbutton(opts, text="Keep saves with moved ROMs",
                                            variable=self.saves_var, style="Card.TCheckbutton")
         self.saves_check.pack(side="left", padx=(16, 0))
         self.structure_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.dup_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.pergame_var.trace_add("write", lambda *a: self._schedule_refresh())
+        # PlayStation package options (shown when .pkg files were found, Generic folders)
+        self.ps_row = ttk.Frame(bottom, style="Card.TFrame")
+        ttk.Checkbutton(self.ps_row, text="Rename PlayStation .pkg files to "
+                        "'Title [Title ID] [Type] [vVersion].pkg'", variable=self.pkgname_var,
+                        style="Card.TCheckbutton").pack(side="left")
+        ttk.Label(self.ps_row, text="Uses the title, ID, type and version stored in each "
+                  "package. 'System / Release type' sorts them into Games, Updates and DLC.",
+                  style="CardMuted.TLabel").pack(side="left", padx=(16, 0))
         # SummerCart64-only options (shown when that device is selected)
         self.sc64_row = ttk.Frame(bottom, style="Card.TFrame")
         ttk.Checkbutton(self.sc64_row, text="One folder per game", variable=self.pergame_var,
@@ -2547,9 +2858,18 @@ class App(tk.Tk):
             self.sc64_row.pack(fill="x", pady=(8, 0), before=self.progress)
         else:
             self.sc64_row.pack_forget()
+        self._update_ps_row()
         self._card_key = None
         if not initial:
             self.refresh()
+
+    def _update_ps_row(self):
+        show = (self.profile_var.get() == PROFILE_GENERIC
+                and any(r.pkg for r in getattr(self, "roms", [])))
+        if show and not self.ps_row.winfo_manager():
+            self.ps_row.pack(fill="x", pady=(8, 0), before=self.progress)
+        elif not show and self.ps_row.winfo_manager():
+            self.ps_row.pack_forget()
 
     def _update_dst_label(self):
         if self.inplace_var.get():
@@ -2594,7 +2914,8 @@ class App(tk.Tk):
     def _make_planner(self):
         return Planner(self.profile_var.get(), self.structure_var.get(), self.dup_var.get(),
                        self._card_info(), self.roms, game_folders=self.pergame_var.get(),
-                       extract=self.extract_var.get(), by_maker=self.maker_var.get())
+                       extract=self.extract_var.get(), by_maker=self.maker_var.get(),
+                       rename_pkg=self.pkgname_var.get())
 
     def check_card(self):
         prof = self.profile_var.get()
@@ -2788,7 +3109,9 @@ class App(tk.Tk):
         query = self.search_var.get().strip().lower()
         rows = [r for r in self.roms
                 if self._in_filter(r.system)
-                and (not query or query in r.path.name.lower())]
+                and (not query or query in r.path.name.lower()
+                     or (r.pkg and query in " ".join((r.pkg.get("title", ""), r.pkg.get(
+                         "title_id", ""), r.pkg.get("content_id", ""))).lower()))]
 
         info = {}
         for r in rows:
@@ -2796,7 +3119,8 @@ class App(tk.Tk):
             if rel is None:
                 dest_text = "(skipped)"
             else:
-                full = rel / r.path.stem / r.path.name if r.companions else rel / r.path.name
+                full = (rel / r.path.stem / r.path.name if r.companions
+                        else rel / planner.file_name(r))
                 dest_text = full.as_posix()
             status, tag = "", ""
             if rel is None:
@@ -2856,6 +3180,7 @@ class App(tk.Tk):
         return not f or (maker_of(system) == f[1:] if f.startswith("@") else system == f)
 
     def _update_sidebar(self):
+        self._update_ps_row()
         counts = Counter(r.system for r in self.roms)
         makers = defaultdict(list)
         for name in counts:
@@ -2905,7 +3230,10 @@ class App(tk.Tk):
         sel = self._selected_roms()
         if len(sel) == 1:
             r = sel[0]
-            self.detail_var.set(r.system + (f": {r.note}" if r.note else ""))
+            text = r.system + (f": {r.note}" if r.note else "")
+            if r.pkg and r.pkg.get("content_id"):
+                text += f"  (content ID {r.pkg['content_id']})"
+            self.detail_var.set(text)
         else:
             self.detail_var.set(f"{len(sel)} ROMs selected" if sel else "")
 
@@ -3097,7 +3425,7 @@ class App(tk.Tk):
             if rel is None:
                 skipped += 1
             else:
-                plan.append((r, rel))
+                plan.append((r, rel, planner.file_name(r)))
         if not plan:
             messagebox.showinfo(APP_NAME, "Nothing to organize for this device and these options.")
             return
@@ -3107,13 +3435,13 @@ class App(tk.Tk):
 
         mode = self.mode_var.get()
         msg = f"{mode.capitalize()} {len(plan):,} {scope} ROM(s) into:\n{dest}\n"
-        unknown = sum(1 for r, _ in plan if r.system == "Unknown")
+        unknown = sum(1 for r, *_ in plan if r.system == "Unknown")
         if unknown:
             msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
         if skipped:
             msg += f"\n{skipped} will be skipped (duplicates, unknown or unsupported)."
         if prof != PROFILE_GENERIC:
-            warned = sum(1 for r, _ in plan if planner.warning(r))
+            warned = sum(1 for r, *_ in plan if planner.warning(r))
             if warned:
                 msg += f"\n{warned} have a warning (see the Status column) and may not load."
         if prof == PROFILE_POCKET and not planner.card["is_card"]:
@@ -3128,7 +3456,7 @@ class App(tk.Tk):
             msg += "\n\nSaves, MSU-1 files and cheats next to the ROMs will be moved along with them."
         if prof in JB_LAYOUTS and prof not in (PROFILE_SC64, PROFILE_SD2SNES):
             if planner.card.get("exists"):
-                missing = sorted({rel.parts[0] for _r, rel in plan
+                missing = sorted({rel.parts[0] for _r, rel, *_ in plan
                                   if rel.parts[0] not in planner.card["dirs"]
                                   and rel.parts[0] != "_Duplicates"})
                 if missing:
@@ -3138,7 +3466,7 @@ class App(tk.Tk):
             if mode == "move" and (dest == source_root or dest in source_root.parents):
                 msg += ("\n\nBack up your saves first - I couldn't verify how this firmware "
                         "keeps saves with moved ROMs.")
-        n_arch = sum(1 for r, _ in plan if r.path.suffix.lower() in ARCHIVE_EXT)
+        n_arch = sum(1 for r, *_ in plan if r.path.suffix.lower() in ARCHIVE_EXT)
         if self.extract_var.get() and n_arch:
             msg += f"\n\n{n_arch:,} archive(s) will be extracted into their folders"
             if self.delarch_var.get() and mode == "move":
@@ -3191,10 +3519,14 @@ class App(tk.Tk):
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["File", "Path", "System", "Identified by", "Note", "Region",
-                            "Size (bytes)", "Duplicate of"])
+                            "Size (bytes)", "Duplicate of", "Title", "Title ID", "Content ID",
+                            "Package type", "Version"])
                 for r in sorted(self.roms, key=lambda r: (r.system, r.path.name.lower())):
+                    pk = r.pkg or {}
                     w.writerow([r.path.name, str(r.path), r.system, r.how, r.note, r.region,
-                                r.size, r.dup_of])
+                                r.size, r.dup_of, pk.get("title", ""), pk.get("title_id", ""),
+                                pk.get("content_id", ""), pk.get("kind", ""),
+                                pk.get("version", "")])
             self.status_var.set(f"Exported {len(self.roms):,} rows to {path}")
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Couldn't write the file:\n{e}")
@@ -3606,7 +3938,7 @@ class App(tk.Tk):
                "saves": self.saves_var.get(), "deep": self.deep_var.get(),
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
-               "delarch": self.delarch_var.get()}
+               "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get()}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
         if self.cfg.get("nxfv"):
