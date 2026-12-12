@@ -311,7 +311,7 @@ calls.clear()
 ro.find_cover(r6, cache, online=True, fetch=fake_fetch({}), force=True)
 ck("force: looks again", len(calls) > 0)
 ck("system without online box art: no download",
-   ro.find_cover(R(d / "x.nsp", "Nintendo Switch"), cache, True, fake_fetch({}))[1]
+   ro.find_cover(R(d / "sf2.zip", "Arcade"), cache, True, fake_fetch({}))[1]
    .startswith("no free online box art"))
 
 # manual cover + remove

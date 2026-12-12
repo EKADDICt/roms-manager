@@ -2750,6 +2750,287 @@ def read_pkg_icon(path: Path):
     return None
 
 
+# ---- Nintendo Switch: icon + title from the game's Control NCA ----------------
+# NSP / NSZ (PFS0) and XCI / XCZ (HFS0 'secure' partition). nsz never compresses
+# the small Control NCA, so the same code reads .nsz / .xcz without decompressing
+# anything. The NCA is decrypted in memory with the user's own prod.keys; only the
+# icon (a JPEG) is ever written to disk, in the cover cache.
+SWITCH_ICON_LANGS = ("AmericanEnglish", "BritishEnglish", "CanadianFrench", "French", "German",
+                     "LatinAmericanSpanish", "Spanish", "Italian", "Dutch", "Portuguese",
+                     "BrazilianPortuguese", "Russian", "Japanese", "Korean",
+                     "TraditionalChinese", "SimplifiedChinese")
+NACP_LANGS = ("AmericanEnglish", "BritishEnglish", "Japanese", "French", "German",
+              "LatinAmericanSpanish", "Spanish", "Italian", "Dutch", "CanadianFrench",
+              "Portuguese", "Russian", "Korean", "TraditionalChinese", "SimplifiedChinese",
+              "BrazilianPortuguese")
+_NCA_CONTROL = 2
+_SW_MAX_ENTRIES = 4096
+
+
+class SwitchIconError(Exception):
+    """Why a Switch file's icon couldn't be read (shown in the cover panel)."""
+
+
+def _aes():
+    try:
+        from Crypto.Cipher import AES  # pycryptodome, installed with nsz (bundled in the .exe)
+        return AES
+    except Exception:
+        try:
+            from Cryptodome.Cipher import AES
+            return AES
+        except Exception:
+            raise SwitchIconError("Switch icons need nsz installed (pip install nsz)")
+
+
+def load_switch_keys(path) -> dict:
+    """prod.keys / keys.txt -> {name: bytes}."""
+    keys = {}
+    try:
+        for line in Path(path).read_text("utf-8", "replace").splitlines():
+            m = re.match(r"\s*([a-z0-9_]+)\s*=\s*([0-9a-f]+)\s*$", line, re.I)
+            if m and len(m.group(2)) % 2 == 0:
+                keys[m.group(1).lower()] = bytes.fromhex(m.group(2))
+    except (OSError, ValueError):
+        pass
+    return keys
+
+
+def _ecb_dec(key: bytes, data: bytes) -> bytes:
+    return _aes().new(key, _aes().MODE_ECB).decrypt(data)
+
+
+def _derived_key(keys: dict, name: str, gen: int):
+    """key_area_key_<kind>_XX or titlekek_XX: from prod.keys, or derived from master_key_XX
+    and the *_source keys the same way nsz / hactool do."""
+    direct = keys.get(f"{name}_{gen:02x}")
+    if direct and len(direct) == 16:
+        return direct
+    master = keys.get(f"master_key_{gen:02x}")
+    if not master:
+        return None
+    try:
+        if name == "titlekek":
+            return _ecb_dec(master, keys["titlekek_source"])
+        kek = _ecb_dec(master, keys["aes_kek_generation_source"])
+        src_kek = _ecb_dec(kek, keys[name + "_source"])
+        return _ecb_dec(src_kek, keys["aes_key_generation_source"])
+    except (KeyError, ValueError):
+        return None
+
+
+def _xts_decrypt(key: bytes, data: bytes, sector: int = 0, sector_size: int = 0x200) -> bytes:
+    """AES-128-XTS with Nintendo's tweak (sector number stored big-endian)."""
+    AES = _aes()
+    k1 = AES.new(key[:16], AES.MODE_ECB)
+    k2 = AES.new(key[16:32], AES.MODE_ECB)
+    out = bytearray()
+    for s in range(0, len(data), sector_size):
+        t = int.from_bytes(k2.encrypt(sector.to_bytes(16, "big")), "little")
+        chunk = data[s:s + sector_size]
+        for b in range(0, len(chunk), 16):
+            tb = t.to_bytes(16, "little")
+            blk = bytes(x ^ y for x, y in zip(chunk[b:b + 16], tb))
+            out += bytes(x ^ y for x, y in zip(k1.decrypt(blk), tb))
+            t <<= 1
+            if t >> 128:
+                t = (t & ((1 << 128) - 1)) ^ 0x87
+        sector += 1
+    return bytes(out)
+
+
+def _ctr_read(f, key: bytes, ctr_hi: bytes, base: int, off: int, n: int) -> bytes:
+    """Read n bytes at NCA offset `off` (file position base + off), AES-CTR decrypted."""
+    AES = _aes()
+    start = off & ~0xF
+    f.seek(base + start)
+    data = f.read(n + (off - start))
+    iv = ctr_hi + (start >> 4).to_bytes(8, "big")
+    plain = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=iv).decrypt(data)
+    return plain[off - start:off - start + n]
+
+
+def _pfs0_entries(f, base: int) -> dict:
+    """PFS0 at file offset base -> {name: (absolute offset, size)}."""
+    f.seek(base)
+    h = f.read(16)
+    if h[:4] != b"PFS0":
+        return {}
+    count, strsz = int.from_bytes(h[4:8], "little"), int.from_bytes(h[8:12], "little")
+    if count > _SW_MAX_ENTRIES or strsz > 1 << 20:
+        return {}
+    table = f.read(count * 0x18)
+    strings = f.read(strsz)
+    data = base + 16 + count * 0x18 + strsz
+    out = {}
+    for i in range(count):
+        e = table[i * 0x18:(i + 1) * 0x18]
+        off, size = int.from_bytes(e[0:8], "little"), int.from_bytes(e[8:16], "little")
+        no = int.from_bytes(e[16:20], "little")
+        name = strings[no:strings.find(b"\0", no)].decode("utf-8", "replace")
+        out[name] = (data + off, size)
+    return out
+
+
+def _hfs0_entries(f, base: int) -> dict:
+    f.seek(base)
+    h = f.read(16)
+    if h[:4] != b"HFS0":
+        return {}
+    count, strsz = int.from_bytes(h[4:8], "little"), int.from_bytes(h[8:12], "little")
+    if count > _SW_MAX_ENTRIES or strsz > 1 << 20:
+        return {}
+    table = f.read(count * 0x40)
+    strings = f.read(strsz)
+    data = base + 16 + count * 0x40 + strsz
+    out = {}
+    for i in range(count):
+        e = table[i * 0x40:(i + 1) * 0x40]
+        off, size = int.from_bytes(e[0:8], "little"), int.from_bytes(e[8:16], "little")
+        no = int.from_bytes(e[16:20], "little")
+        name = strings[no:strings.find(b"\0", no)].decode("utf-8", "replace")
+        out[name] = (data + off, size)
+    return out
+
+
+def switch_container(f) -> dict:
+    """{name: (offset, size)} of the files in an NSP/NSZ, or of an XCI/XCZ's secure partition."""
+    f.seek(0)
+    head = f.read(0x200)
+    if head[:4] == b"PFS0":
+        return _pfs0_entries(f, 0)
+    for start in (0, 0x1000):  # some XCI dumps carry a 0x1000-byte key area in front
+        f.seek(start + 0x100)
+        h = f.read(0x40)
+        if h[:4] == b"HEAD":
+            root = start + int.from_bytes(h[0x30:0x38], "little")
+            parts = _hfs0_entries(f, root)
+            if "secure" in parts:
+                return _hfs0_entries(f, parts["secure"][0])
+    return {}
+
+
+def _ticket_titlekey(f, off: int, size: int):
+    """Encrypted common title key of a .tik (None for personalised tickets)."""
+    f.seek(off)
+    t = f.read(min(size, 0x400))
+    sig = int.from_bytes(t[0:4], "little")
+    pad = {0x10000: 0x23C, 0x10001: 0x13C, 0x10002: 0x7C, 0x10003: 0x23C,
+           0x10004: 0x13C, 0x10005: 0x7C}.get(sig)
+    if pad is None or len(t) < pad + 0x180:
+        return None
+    body = t[4 + pad:]
+    if body[0x141] != 0:  # title key type: 0 common, 1 personalised (RSA, console-bound)
+        return None
+    return body[0x40:0x50]
+
+
+def read_switch_control(path: Path, keys_path) -> dict:
+    """Icon and title of a Switch NSP/NSZ/XCI/XCZ -> {"icon": jpeg bytes, "title": str,
+    "publisher": str, "lang": str}. Raises SwitchIconError with a readable reason."""
+    if not keys_path:
+        raise SwitchIconError("needs your prod.keys (set it in Switch NSZ... settings)")
+    keys = load_switch_keys(keys_path)
+    hk = keys.get("header_key")
+    if not hk or len(hk) != 32:
+        raise SwitchIconError(f"header_key missing from {Path(keys_path).name}")
+    AES = _aes()
+    try:
+        with open(path, "rb") as f:
+            files = switch_container(f)
+            if not files:
+                raise SwitchIconError("not a readable NSP / NSZ / XCI / XCZ")
+            tickets = {n[:-4].lower(): v for n, v in files.items() if n.lower().endswith(".tik")}
+            control = None
+            for name, (off, size) in files.items():
+                if not name.lower().endswith(".nca") or name.lower().endswith(".cnmt.nca") \
+                        or size < 0xC00:
+                    continue
+                f.seek(off)
+                hdr = _xts_decrypt(hk, f.read(0xC00))
+                if hdr[0x200:0x204] not in (b"NCA3", b"NCA2"):
+                    raise SwitchIconError("couldn't decrypt the file with your header_key")
+                if hdr[0x205] == _NCA_CONTROL:
+                    control = (off, size, hdr)
+                    break
+            if not control:
+                raise SwitchIconError("no Control NCA in this file (DLC or a broken dump?)")
+            off, size, hdr = control
+            gen = max(hdr[0x206], hdr[0x220])
+            gen = gen - 1 if gen > 0 else 0
+            rights = hdr[0x230:0x240]
+            if any(rights):
+                tik = tickets.get(rights.hex())
+                if not tik:
+                    raise SwitchIconError("title key ticket (.tik) missing from the file")
+                enc = _ticket_titlekey(f, *tik)
+                kek = _derived_key(keys, "titlekek", gen)
+                if enc is None:
+                    raise SwitchIconError("personalised ticket: the title key can't be read")
+                if not kek:
+                    raise SwitchIconError(f"master_key_{gen:02x} missing from your keys "
+                                          "(update prod.keys)")
+                key = _ecb_dec(kek, enc)
+            else:
+                kind = ("key_area_key_application", "key_area_key_ocean",
+                        "key_area_key_system")[min(hdr[0x207], 2)]
+                kak = _derived_key(keys, kind, gen)
+                if not kak:
+                    raise SwitchIconError(f"master_key_{gen:02x} missing from your keys "
+                                          "(update prod.keys)")
+                key = _ecb_dec(kak, hdr[0x300:0x340])[0x20:0x30]
+            # section 0 of a Control NCA: RomFS (IVFC), AES-CTR
+            fsh = hdr[0x400:0x600]
+            if fsh[0x3] != 0 or fsh[0x4] != 3 or fsh[0x8:0xC] != b"IVFC":
+                raise SwitchIconError("unexpected Control NCA layout")
+            sec_start = int.from_bytes(hdr[0x240:0x244], "little") * 0x200
+            romfs = sec_start + int.from_bytes(fsh[0x18 + 5 * 0x18:0x20 + 5 * 0x18], "little")
+            ctr_hi = fsh[0x140:0x148][::-1]
+            rd = lambda o, n: _ctr_read(f, key, ctr_hi, off, o, n)
+            rh = rd(romfs, 0x50)
+            q = [int.from_bytes(rh[i:i + 8], "little") for i in range(0, 0x50, 8)]
+            if q[0] != 0x50:
+                raise SwitchIconError("couldn't decrypt the icon (wrong keys?)")
+            meta_off, meta_size, data_off = q[7], q[8], q[9]
+            if meta_size > 1 << 20:
+                raise SwitchIconError("unexpected Control NCA layout")
+            meta = rd(romfs + meta_off, meta_size)
+            found, pos = {}, 0
+            while pos + 0x20 <= len(meta):
+                d_off = int.from_bytes(meta[pos + 8:pos + 16], "little")
+                d_size = int.from_bytes(meta[pos + 16:pos + 24], "little")
+                n_len = int.from_bytes(meta[pos + 28:pos + 32], "little")
+                name = meta[pos + 32:pos + 32 + n_len].decode("utf-8", "replace")
+                found[name] = (d_off, d_size)
+                pos += 0x20 + ((n_len + 3) & ~3)
+            out = {"icon": None, "title": "", "publisher": "", "lang": ""}
+            for lang in SWITCH_ICON_LANGS:
+                ent = found.get(f"icon_{lang}.dat")
+                if ent and 0 < ent[1] <= COVER_MAX_BYTES:
+                    data = rd(romfs + data_off + ent[0], ent[1])
+                    if image_kind(data):
+                        out["icon"], out["lang"] = data, lang
+                        break
+            nacp = found.get("control.nacp")
+            if nacp and nacp[1] >= 0x3000:
+                raw = rd(romfs + data_off + nacp[0], 0x3000)
+                for i in range(16):
+                    name = raw[i * 0x300:i * 0x300 + 0x200].split(b"\0", 1)[0]
+                    if name:
+                        out["title"] = name.decode("utf-8", "replace").strip()
+                        out["publisher"] = raw[i * 0x300 + 0x200:i * 0x300 + 0x300] \
+                            .split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+                        break
+            if not out["icon"]:
+                raise SwitchIconError("no icon inside the file")
+            return out
+    except SwitchIconError:
+        raise
+    except (OSError, ValueError, IndexError, KeyError) as e:
+        raise SwitchIconError(f"couldn't read the file ({e.__class__.__name__})")
+
+
+
 def local_cover_file(path: Path):
     """An image next to the ROM with the same name, or in a covers / boxart folder."""
     stem = path.stem if path.suffix else path.name
@@ -2824,7 +3105,7 @@ class CoverCache:
                 return p
         return None
 
-    def store(self, key: str, data: bytes, source: str):
+    def store(self, key: str, data: bytes, source: str, extra: dict = None):
         """Save image bytes as this key's cover. Returns (path, "") or (None, why)."""
         blob, ext = normalize_cover(data)
         if blob is None:
@@ -2837,7 +3118,7 @@ class CoverCache:
             p.write_bytes(blob)
         except OSError as e:
             return None, f"couldn't save the cover: {e}"
-        self._set(key, {"source": source, "time": int(__import__("time").time())})
+        self._set(key, dict(extra or {}, source=source, time=int(__import__("time").time())))
         return p, ""
 
     def remove(self, key: str):
@@ -2992,7 +3273,7 @@ def libretro_lookup(system: str, stem: str, region: str = "", fetch=http_get,
 
 
 def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
-               force: bool = False):
+               force: bool = False, keys=None):
     """Cover for a ROM -> (path or None, message). Looks in the cache first, then the
     local sources, then online (only if `online`). `force` retries after a miss/removal."""
     key = cache.key(rom)
@@ -3018,6 +3299,14 @@ def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
             p, why = cache.store(key, icon, "package icon")
             if p:
                 return p, "icon stored in the package"
+    if rom.path.suffix.lower() in SWITCH_EXT:
+        try:
+            ctl = read_switch_control(rom.path, keys if keys is not None else find_keys())
+        except SwitchIconError as e:
+            return None, f"Switch icon: {e}"
+        p, why = cache.store(key, ctl["icon"], "icon inside the file",
+                             {"title": ctl["title"], "publisher": ctl["publisher"]})
+        return (p, "icon inside the file") if p else (None, why)
     if not online:
         return None, ("online lookup is off - tick 'Look up covers online', or use "
                       "Set from file")
@@ -3032,7 +3321,8 @@ def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
     return None, how
 
 
-def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=http_get):
+def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=http_get,
+                 keys=None):
     """Find covers for many ROMs in the background. Posts ("cover_progress", i, n) and
     finally ("cover_bulk_done", found, total, stopped, offline_message, missing) where
     missing = [(system, file name, why)] for the games still without a cover."""
@@ -3042,7 +3332,7 @@ def cover_worker(roms, cache: CoverCache, online: bool, q, cancel=None, fetch=ht
             stopped = True
             break
         try:
-            p, msg = find_cover(rom, cache, online, fetch)
+            p, msg = find_cover(rom, cache, online, fetch, keys=keys)
         except Exception as e:  # never let one odd file stop the run
             p, msg = None, str(e)
         if p:
@@ -3065,7 +3355,7 @@ def missing_report(missing: list) -> str:
     for system in sorted(by, key=lambda s: (-len(by[s]), s)):
         items = by[system]
         note = ("  (no free online box art: use Set from file or images next to the ROMs)"
-                if system not in LIBRETRO_SYSTEMS else "")
+                if system not in LIBRETRO_SYSTEMS and system != "Nintendo Switch" else "")
         lines.append(f"{system}: {len(items):,}{note}")
         for name, why in sorted(items):
             lines.append(f"    {name}" + (f"  -  {why}" if why and not note else ""))
@@ -3573,7 +3863,7 @@ class App(tk.Tk):
             self._display_cover(None, "")
             self.cover_label.config(text="Select a game")
             return
-        self.cover_title_var.set(cover_title(rom))
+        self.cover_title_var.set(self._cover_name(rom))
         key = self.covers.key(rom)
         p = self.covers.path(key)
         if p and not force:
@@ -3583,10 +3873,11 @@ class App(tk.Tk):
         self.cover_label.config(image="", text="Looking for a cover...")
         self.cover_src_var.set("")
         online = self.covers_online_var.get()
+        keys = self._switch_keys()
 
         def work():
             try:
-                p, msg = find_cover(rom, self.covers, online, force=force)
+                p, msg = find_cover(rom, self.covers, online, force=force, keys=keys)
             except Exception as e:
                 p, msg = None, f"cover lookup failed: {e}"
             self.q.put(("cover_found", gen, p, msg))
@@ -3637,6 +3928,12 @@ class App(tk.Tk):
                                    "for a different one")
             return
         self._show_cover(rom, force=True)
+
+    def _switch_keys(self):
+        return find_keys(self._nsz_opts().get("keys", ""))
+
+    def _cover_name(self, rom):
+        return self.covers.entry(self.covers.key(rom)).get("title") or cover_title(rom)
 
     def search_cover(self):
         """Pick a cover from the closest libretro-thumbnails names, or type a name."""
@@ -3757,7 +4054,7 @@ class App(tk.Tk):
             return
         self._set_busy(True, f"Looking for covers for {len(roms):,} game(s)...")
         threading.Thread(target=cover_worker, args=(roms, self.covers, online, self.q, self.cancel),
-                         daemon=True).start()
+                         kwargs={"keys": self._switch_keys()}, daemon=True).start()
 
     # ---- small helpers ----------------------------------------------------
     def _browse(self, var):
@@ -4872,6 +5169,9 @@ class App(tk.Tk):
             _, gen, p, msg = msg
             if gen == self._cover_gen:
                 self._display_cover(p, msg[:1].upper() + msg[1:])
+                rom = self._cover_rom(quiet=True)
+                if rom:
+                    self.cover_title_var.set(self._cover_name(rom))
         elif kind == "cover_progress":
             self._set_progress(msg[1], msg[2], "Covers:")
         elif kind == "cover_bulk_done":

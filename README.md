@@ -76,21 +76,31 @@ Select a game: its cover shows in the **Cover** panel on the right. Where it com
 2. an image next to the ROM with the same name (`Game (USA).png`), or in a `covers`, `boxart`,
    `Named_Boxarts`, `images` or `media/covers` folder beside it;
 3. PS4 / PS5 `.pkg`: the `icon0.png` stored in the clear in the package (nothing is decrypted;
-   Switch, PS3 and Vita icons are encrypted, so those need 1, 2 or 4);
+   PS3 and Vita icons are encrypted, so those need 1, 2 or 4);
+   Switch NSP / NSZ / XCI / XCZ: the game's own icon and title, read from its Control NCA with
+   **your** `prod.keys` (the one set in *Switch NSZ...*, or `~/.switch/prod.keys`). nsz never
+   compresses that small NCA, so .nsz / .xcz work without decompressing. Only that NCA is
+   decrypted, in memory; only the icon is saved. eShop dumps need their `.tik` (common tickets
+   only). Needs nsz installed (it brings pycryptodome); the .exe has it;
 4. only if **Look up covers online** is ticked (off by default): box art from
    [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails), the free,
    community-made set RetroArch uses. Looked up by No-Intro name (`Title (Region)`, GoodTools
    `(U) [!]` names are converted); if the exact name isn't there, the list of names for that
-   system is read once (GitHub API, cached 30 days) and the closest title in your region is used.
+   system is read once (GitHub API, or the thumbnails.libretro.com folder page; cached 30 days)
+   and the closest title is used: tags, accents, "The", punctuation, `: ` vs ` - `, `&`, roman
+   numerals and scene-style `Name_USA_SNES` names are ignored, sequel numbers must match.
    Files come from `raw.githubusercontent.com`, or `thumbnails.libretro.com` if GitHub can't be reached.
 - Every cover is saved once in `~/.rom_organizer_covers` (shrunk to 512 px, PNG), so it works
   offline afterwards and survives moving / organizing the ROM. Misses aren't asked for again for 14 days.
-- **Covers for list** fetches covers for everything listed (Stop works; stops at the first network error).
-  **Find cover** looks again for one game; **Remove** forgets it (and stops automatic lookups for it).
+- **Covers for list** fetches covers for everything listed (Stop works; stops at the first network
+  error) and then lists the games still without one, by system, with the reason.
+  **Find cover** looks again for one game; **Search cover...** shows the closest names in
+  libretro-thumbnails to pick from (or tries a name you type); **Remove** forgets the cover (and
+  stops automatic lookups for it). The panel always says why a game has no cover.
   Right-click has the same actions.
 - No internet / timeouts (8 s): the panel says "offline" and nothing else is affected.
-- No cover art is bundled with the app. Switch, PS4 / PS5, Neo Geo and arcade have no online
-  source here (libretro has none / uses other names); use local images or Set from file.
+- No cover art is bundled with the app. PS4 / PS5 (besides the package icon), Switch (besides
+  the icon in the file), Neo Geo and arcade have no online source here; use local images or Set from file.
 
 ## Windows .exe
 `ROMsManager.exe` is a single file: no Python needed. It's built by GitHub Actions
@@ -109,7 +119,7 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 
 ## Tests
 `python tests/test_<name>.py` — synthetic cards/libraries, each prints FAILURES: 0 when fine
-(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg, covers). Tk is stubbed, so they run headless.
+(sc64, duo_sd2snes, subs, extract, maker, stop, nsz, nxfv, frozen, pkg, covers, switch_icon). Tk is stubbed, so they run headless.
 
 ## Known gaps
 - GUI not exercised in automated tests. nsz is tested with a stand-in program that speaks its
@@ -123,5 +133,7 @@ Pushing a tag like `v1.0` also attaches the .exe to a GitHub release.
 - Covers: the online lookup is tested against a fake server (plus one manual run that fetched a real
   SNES cover); the PS4 / PS5 icon0.png reader only against synthetic packages. A few libretro system
   names (Intellivision, Game Gear, GBC, TurboGrafx-CD, Amiga, Pokemon Mini, Supervision) weren't
-  confirmed with a real download. The GitHub name-list step is unauthenticated (60 requests / hour).
+  confirmed with a real download. The Switch icon reader is tested on synthetic NSP / NSZ / XCI
+  files built with made-up keys (its AES-XTS and key derivation are checked against nsz's own
+  code), not on real dumps. The GitHub name-list step is unauthenticated (60 requests / hour).
 - 64DD IPL installer and metadata packs are not handled. .rar extraction untested.
