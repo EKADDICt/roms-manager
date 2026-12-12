@@ -2280,7 +2280,7 @@ class App(tk.Tk):
         head = ttk.Frame(outer)
         head.pack(fill="x")
         ttk.Label(head, text="ROM Organizer", style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="Scan  ->  review  ->  organize",
+        ttk.Label(head, text="One App 4 All",
                   style="Muted.TLabel").pack(side="left", padx=14, pady=(8, 0))
 
         # folders card
