@@ -69,7 +69,7 @@ check("zip fine, 7z flagged", W("Pack (USA) (NES).zip") == "" and "Extract" in W
 
 # --- per-game folders + saves dirs, copy PC -> card
 pg = ro.Planner(ro.PROFILE_SC64, ro.SUB_AUTO, ro.DUP_KEEP, card, roms, game_folders=True)
-check("per-game rel dir", str(pg.rel_dir(by["Mario64 (USA).z64"])) == "N64/Mario64 (USA)", pg.rel_dir(by["Mario64 (USA).z64"]))
+check("per-game rel dir", pg.rel_dir(by["Mario64 (USA).z64"]).as_posix() == "N64/Mario64 (USA)", pg.rel_dir(by["Mario64 (USA).z64"]))
 plan = [(r, pg.rel_dir(r)) for r in roms if pg.rel_dir(r)]
 q = queue.Queue(); ro.organize_worker(plan, "copy", sd, pc, False, False, q, True, True)
 msgs = []
@@ -124,7 +124,7 @@ check("empty old saves/ removed", not (flat/"snes_rom"/"saves").exists())
 
 # --- regressions: Pocket / jailbreak planners still behave
 pp = ro.Planner(ro.PROFILE_POCKET, ro.SUB_AUTO, ro.DUP_KEEP, ro.read_card(d/"nonexistent"), roms)
-check("Pocket planner unchanged", str(pp.rel_dir(by["Mario (USA).nes"])) == "Assets/nes/common")
+check("Pocket planner unchanged", pp.rel_dir(by["Mario (USA).nes"]).as_posix() == "Assets/nes/common")
 pn = ro.Planner(ro.PROFILE_NTMINI, ro.SUB_NONE, ro.DUP_KEEP, ro.read_card(d/"nonexistent"), roms)
 check("Nt mini planner unchanged", str(pn.rel_dir(by["Mario (USA).nes"])) == "NES" and pn.rel_dir(by["Mario64 (USA).z64"]) is None)
 print("\nFAILURES:", fails)
