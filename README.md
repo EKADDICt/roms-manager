@@ -31,7 +31,7 @@ produced by GitHub Actions.
 
 ## Download (Windows)
 1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
-   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.4 at the time of writing).
+   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.5 at the time of writing).
 2. Extract the whole zip.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
