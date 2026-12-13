@@ -5,7 +5,7 @@ console each file is for, sorts the files into the folders your flash cart or FP
 expects, and can undo what it did. It also handles Nintendo Switch NSP / NSZ / XCI / XCZ
 compression, PlayStation `.pkg` files and game covers. The list is split into one tab per
 maker (Nintendo, Sony, Sega, Analogue...), and the window can be themed (Classic, PS1 Modern,
-Midnight).
+Midnight and six console-inspired looks).
 
 It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build is
 produced by GitHub Actions.
@@ -108,8 +108,12 @@ and the Switch buttons work inside the current tab, and the app reopens on the t
 **Themes.** **Theme...** at the top right opens a scrolling list of themes with a live preview.
 A click applies the theme right away, and the app remembers it. The themes are **Classic** (the
 original light look), **PS1 Modern** (a modern take on the grey 32-bit console era: charcoal
-panels with green, red, blue and pink accents) and **Midnight** (dark, violet accent). To add a
-theme, add one entry to `THEMES` in `rom_organizer.py`. Any colour you leave out comes from
+panels with green, red, blue and pink accents), **Midnight** (dark, violet accent) and these
+console-inspired themes with original colours (no logos): **16-Bit Retro** (light two-tone grey,
+purple buttons, red/yellow/green/blue accents), **64-Bit Dark** (charcoal, green accent),
+**Handheld Green** (olive pocket-screen shades, monospace font), **Black 16-Bit** (black and
+graphite, red accent), **Indigo Cube** (deep indigo, violet accent) and **Arcade Neon** (near
+black with magenta and cyan). To add a theme, add one entry to `THEMES` in `rom_organizer.py`. Any colour you leave out comes from
 Classic, and `tests/test_themes.py` checks that text stays readable.
 
 **Filters.** The **Show: Region / Type** menus above the list hide or show games right away.
