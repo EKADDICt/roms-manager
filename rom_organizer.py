@@ -3549,6 +3549,22 @@ THEMES = {
         "odd": "#1e2638", "cover_bg": "#141b2a", "trough": "#263046",
         "warn": "#fbbf24", "bad": "#f87171", "good": "#34d399",
     },
+    "16-Bit Retro": {
+        "about": "Inspired by early-90s home consoles: a light two-tone grey plastic shell, "
+                 "deep purple buttons and the four coloured face buttons as accents.",
+        # light grey shell, darker grey trim, purple keys: original colours, no logos
+        "bg": "#cfced6", "panel": "#ecebf0", "text": "#22212b", "muted": "#5f5d6b",
+        "border": "#b4b2be", "accent": "#5a4a9c", "accent_dk": "#47397f", "accent_fg": "#ffffff",
+        "accent_off": "#b9b2d6", "button": "#d9d7e0", "button_hi": "#c8c5d3",
+        "button_off": "#e1e0e6", "text_off": "#9a98a6", "field": "#f7f6fa",
+        "select": "#cfc6ee", "select_fg": "#22212b", "heading": "#dddce4", "heading_hi": "#d0cfd9",
+        "tab": "#bfbdc9", "tab_off": "#d6d5dd", "odd": "#f3f2f6", "cover_bg": "#dddce4",
+        "trough": "#d0cfd9", "warn": "#a15c00", "bad": "#b4231f", "good": "#1f7a3c",
+        # red, yellow, green, blue face buttons: colour only, no symbols
+        "stripe": ["#d0342c", "#e8b21e", "#2f9a4c", "#2f5fbf"],
+        "fonts": ["Trebuchet MS", "Segoe UI", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Arial Black", "Trebuchet MS", "Segoe UI Semibold", "DejaVu Sans"],
+    },
 }
 
 
