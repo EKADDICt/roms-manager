@@ -106,7 +106,7 @@ and the Switch buttons work inside the current tab, and the app reopens on the t
 
 **Look and Settings.** The app uses one theme, **Arcade Neon**: a near-black cabinet with
 neon magenta and cyan, inspired by arcade machines (original colours, no logos). **Settings** at
-the top right holds: Look up covers online, Open covers folder, Switch NSZ settings... and About.
+the top right holds: Look up covers online, Open covers folder, Switch NSZ settings..., Switch NCA integrity check... and About.
 Colours live in `THEMES` in `rom_organizer.py`, and `tests/test_themes.py` checks that text stays
 readable.
 
@@ -145,6 +145,37 @@ left where they are, and the Organize confirmation says how many are hidden.
 **Keys.** Use your own `prod.keys` / `keys.txt`, dumped from your own console (for example with
 Lockpick_RCM). Pick the file in **Switch NSZ...**, or leave it in `~/.switch/` or
 `~/.config/nsz/`. Info works without keys; compress, decompress, verify and Switch icons need them.
+
+**Check NCA integrity and sort (originals vs modified / corrupted).** Click **Check NCAs...**
+(under the Switch buttons), right-click a file and choose **Switch: check NCA integrity / sort...**,
+or use **Settings > Switch NCA integrity check...**. It works on the selected Switch files, or on
+every listed one, with your `prod.keys`. For every NCA inside an NSP / XCI it checks:
+- the NCA header signature against Nintendo's public key (the check the console and hactool do);
+- the hash of each section header against the signed header;
+- the Meta NCA: its hash table against the signed master hash, then the CNMT inside it, which
+  lists the SHA-256 and size of every other NCA of the game; each NCA is hashed and compared;
+- XCI: the secure partition's own hash of each entry.
+
+Each file gets one result:
+- **Original**: every signature and hash checks out, nothing is missing or extra.
+- **Modified**: an NCA header doesn't match Nintendo's signature (edited: title rights removed,
+  key generation lowered, re-keyed... or damaged in the header), or an NCA that no CNMT lists.
+- **Corrupted**: a hash or size doesn't match, an NCA listed in the CNMT is missing, the file is
+  cut short, or a header can't be decrypted.
+- **Not fully checked**: missing keys (for example a newer `master_key_XX`), or NSZ / XCZ, whose
+  compressed NCZ content can't be hashed (headers and the CNMT are still checked; use **Verify**
+  in **Switch NSZ...** for the content).
+
+Turn on **Sort after checking** to move (or copy) the files into `Original` and
+`Modified or corrupted` folders, next to each file or inside a folder you choose. Files that
+weren't fully checked stay where they are, and **Undo last** puts moved files back. A report
+window lists every file with its reasons.
+
+What it can't tell you: tickets (`.tik`), certificates and other non-NCA files aren't checked;
+"modified" vs "corrupted" is a best guess (a damaged header also fails the signature); and a file
+that passes is only proven to hold Nintendo's original NCAs - it can still be, for example, an NSP
+rebuilt from a cartridge dump or carry a different ticket. NCA2 (very early) files only get the
+signature and hash checks, not the section header check.
 
 **View contents (NxFileViewer).** Right-click a file and choose **Switch: view contents** to open
 it in [NxFileViewer](https://github.com/Myster-Tee/NxFileViewer), a separate Windows app you
@@ -282,14 +313,16 @@ python tests/test_<name>.py
 Each test file prints `FAILURES: 0` when everything passes. Tk is stubbed, so the tests run
 without a display. They cover SC64, Duo / SD2SNES, subfolders, archive extraction,
 manufacturer grouping, Stop, nsz, NxFileViewer, the frozen .exe, PlayStation packages, covers,
-Switch icons and filters, all on synthetic files. CI runs every test file on Windows, builds the
+Switch icons, the NCA integrity check and filters, all on synthetic files. CI runs every test file on Windows, builds the
 app and runs `tests/smoke_exe.py` on the result.
 
 ## Limitations and untested areas
 - **GUI.** The interface isn't covered by automated tests; it has been checked by hand under Xvfb.
 - **No real console files or keys were used.** nsz is tested with a stand-in program that
   speaks its JSON protocol, plus the real bundled nsz's missing-keys error. PlayStation packages
-  and the Switch icon reader are tested on synthetic files with made-up keys. The AES-XTS and key
+  and the Switch icon reader and NCA check are tested on synthetic files with made-up keys
+  (the NCA check's tests sign headers with their own RSA key, since Nintendo's private key isn't
+  public; Nintendo's public modulus is taken from hactool and Atmosphere, which agree). The AES-XTS and key
   derivation are cross-checked against nsz's own code. The PS5 / FIH package rules come from
   public documentation.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
@@ -310,7 +343,8 @@ app and runs `tests/smoke_exe.py` on the result.
 This tool ships **no keys, no games, no firmware and no cover art**. It never decrypts anything
 without keys: it uses only the keys you provide from your own console. PlayStation packages are
 read only where they are unencrypted. Switch files are decrypted with your keys, in memory, only
-to read the game's icon and title, and only the icon is saved. Use it with games you own.
+to read the game's icon and title (only the icon is saved) and to check NCA integrity (nothing
+is saved). Use it with games you own.
 
 ## Credits and licenses
 - [nsz](https://github.com/nicoboss/nsz) by nicoboss and contributors (MIT license).
