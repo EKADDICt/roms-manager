@@ -3407,8 +3407,8 @@ def find_cover(rom, cache: CoverCache, online: bool = False, fetch=http_get,
                              {"title": ctl["title"], "publisher": ctl["publisher"]})
         return (p, "icon inside the file") if p else (None, why)
     if not online:
-        return None, ("online lookup is off - tick 'Look up covers online', or use "
-                      "Set from file")
+        return None, ("online lookup is off - turn on Settings > Look up covers online, "
+                      "or use Set from file")
     try:
         data, how = libretro_lookup(rom.system, cover_title(rom), rom.region, fetch, cache)
     except CoverOffline as e:
@@ -3509,119 +3509,11 @@ FONT = BASE_FONT = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
 
 # ---- themes -------------------------------------------------------------------
 # A theme is one entry here: colours (and optionally fonts) for every part of the window.
-# Missing keys fall back to Classic, so a new theme only needs the colours it changes.
+# The app uses Arcade Neon only (no theme picker); a theme added later only needs the
+# colours it changes, the rest come from the default.
 # "stripe" is the thin colour bar under the title; "fonts" are tried in order.
-THEME_DEFAULT = "Classic"
+THEME_DEFAULT = "Arcade Neon"
 THEMES = {
-    "Classic": {
-        "about": "The original light look.",
-        "bg": "#f3f4f9", "panel": "#ffffff", "text": "#1f2430", "muted": "#7a8194",
-        "border": "#dfe2ea", "accent": "#4f6bed", "accent_dk": "#3d55c4", "accent_fg": "#ffffff",
-        "accent_off": "#b8c1f0", "button": "#e8eaf3", "button_hi": "#d9dcec",
-        "button_off": "#eef0f6", "text_off": "#a5abbb", "field": "#ffffff",
-        "select": "#dfe6ff", "select_fg": "#1f2430", "heading": "#eceef6", "heading_hi": "#e0e3ef",
-        "tab": "#e4e7f0", "tab_off": "#eceef4", "odd": "#f8f9fc", "cover_bg": "#eef0f6",
-        "trough": "#e4e7f0", "warn": "#b45309", "bad": "#b91c1c", "good": "#15803d",
-        "stripe": [], "fonts": [], "title_fonts": [],
-    },
-    "PS1 Modern": {
-        "about": "A modern take on the grey 32-bit console era: charcoal panels, "
-                 "crisp light text and the four classic button colours as accents.",
-        "bg": "#17181c", "panel": "#24262c", "text": "#e9eaee", "muted": "#9399a6",
-        "border": "#3a3d46", "accent": "#3d6fd9", "accent_dk": "#2f59b5", "accent_fg": "#ffffff",
-        "accent_off": "#34405e", "button": "#363942", "button_hi": "#454955",
-        "button_off": "#2b2d34", "text_off": "#5f6470", "field": "#1c1d22",
-        "select": "#33476f", "select_fg": "#ffffff", "heading": "#2f3138", "heading_hi": "#3a3d46",
-        "tab": "#2b2d34", "tab_off": "#1f2025", "odd": "#282a31", "cover_bg": "#1c1d22",
-        "trough": "#2f3138", "warn": "#e8b84a", "bad": "#ef6a62", "good": "#4cc38a",
-        # triangle green, circle red, cross blue, square pink: colour only, no symbols
-        "stripe": ["#4cc38a", "#ef6a62", "#3d6fd9", "#e58ac0"],
-        "fonts": ["Bahnschrift", "Segoe UI", "DejaVu Sans", "Helvetica"],
-        "title_fonts": ["Bahnschrift SemiBold", "Bahnschrift", "Segoe UI Semibold", "DejaVu Sans"],
-    },
-    "Midnight": {
-        "about": "A calm dark theme with a violet accent.",
-        "bg": "#111827", "panel": "#1a2233", "text": "#e5e7eb", "muted": "#94a3b8",
-        "border": "#2b364a", "accent": "#7647e0", "accent_dk": "#6235c9", "accent_off": "#40366a",
-        "button": "#263046", "button_hi": "#323d57", "button_off": "#1e2638",
-        "text_off": "#55607a", "field": "#141b2a", "select": "#3b3170", "select_fg": "#ffffff",
-        "heading": "#222b3e", "heading_hi": "#2b364a", "tab": "#1e2638", "tab_off": "#151c2b",
-        "odd": "#1e2638", "cover_bg": "#141b2a", "trough": "#263046",
-        "warn": "#fbbf24", "bad": "#f87171", "good": "#34d399",
-    },
-    "16-Bit Retro": {
-        "about": "Inspired by early-90s home consoles: a light two-tone grey plastic shell, "
-                 "deep purple buttons and the four coloured face buttons as accents.",
-        # light grey shell, darker grey trim, purple keys: original colours, no logos
-        "bg": "#cfced6", "panel": "#ecebf0", "text": "#22212b", "muted": "#5f5d6b",
-        "border": "#b4b2be", "accent": "#5a4a9c", "accent_dk": "#47397f", "accent_fg": "#ffffff",
-        "accent_off": "#b9b2d6", "button": "#d9d7e0", "button_hi": "#c8c5d3",
-        "button_off": "#e1e0e6", "text_off": "#9a98a6", "field": "#f7f6fa",
-        "select": "#cfc6ee", "select_fg": "#22212b", "heading": "#dddce4", "heading_hi": "#d0cfd9",
-        "tab": "#bfbdc9", "tab_off": "#d6d5dd", "odd": "#f3f2f6", "cover_bg": "#dddce4",
-        "trough": "#d0cfd9", "warn": "#a15c00", "bad": "#b4231f", "good": "#1f7a3c",
-        # red, yellow, green, blue face buttons: colour only, no symbols
-        "stripe": ["#d0342c", "#e8b21e", "#2f9a4c", "#2f5fbf"],
-        "fonts": ["Trebuchet MS", "Segoe UI", "DejaVu Sans", "Helvetica"],
-        "title_fonts": ["Arial Black", "Trebuchet MS", "Segoe UI Semibold", "DejaVu Sans"],
-    },
-    "64-Bit Dark": {
-        "about": "Inspired by late-90s 64-bit consoles: a charcoal shell, a bright green "
-                 "start-button accent and a red, yellow, green and blue stripe.",
-        "bg": "#1b1c1f", "panel": "#26282c", "text": "#ececee", "muted": "#9a9ca3",
-        "border": "#3b3d43", "accent": "#1b7d44", "accent_dk": "#156636", "accent_fg": "#ffffff",
-        "accent_off": "#2e4a3a", "button": "#383a40", "button_hi": "#464951",
-        "button_off": "#2c2e33", "text_off": "#61646c", "field": "#1f2023",
-        "select": "#2f5a43", "select_fg": "#ffffff", "heading": "#303237", "heading_hi": "#3b3d43",
-        "tab": "#2c2e33", "tab_off": "#202125", "odd": "#2a2c31", "cover_bg": "#1f2023",
-        "trough": "#303237", "warn": "#f2c230", "bad": "#f0605a", "good": "#4cc38a",
-        "stripe": ["#e0403a", "#f2c230", "#2fa35a", "#3a6fd8"],
-        "fonts": ["Segoe UI", "DejaVu Sans", "Helvetica"],
-        "title_fonts": ["Segoe UI Black", "Arial Black", "Segoe UI Semibold", "DejaVu Sans"],
-    },
-    "Handheld Green": {
-        "about": "Inspired by the first pocket handhelds: olive-green screen shades on a "
-                 "warm grey case, with a deep magenta button accent.",
-        "bg": "#c7c9bd", "panel": "#c9d79a", "text": "#16301a", "muted": "#3f5a2c",
-        "border": "#9fae6e", "accent": "#8a2452", "accent_dk": "#701c42", "accent_fg": "#ffffff",
-        "accent_off": "#c9a3b4", "button": "#b4c47c", "button_hi": "#a5b66c",
-        "button_off": "#d1dbae", "text_off": "#7d8a5a", "field": "#d6e2ab",
-        "select": "#3e6b2e", "select_fg": "#f2f7dc", "heading": "#b8c784", "heading_hi": "#aabb74",
-        "tab": "#b0b2a5", "tab_off": "#d3d5ca", "odd": "#c1d08e", "cover_bg": "#bfce88",
-        "trough": "#b4c47c", "warn": "#7a4a00", "bad": "#9c1b1b", "good": "#1d5c22",
-        # the four screen shades, darkest to lightest
-        "stripe": ["#16301a", "#3e6b2e", "#7d9a3a", "#a9bd5a"],
-        "fonts": ["Lucida Console", "Consolas", "DejaVu Sans Mono", "Courier New"],
-        "title_fonts": ["Lucida Console", "Consolas", "DejaVu Sans Mono", "Courier New"],
-    },
-    "Black 16-Bit": {
-        "about": "Inspired by the glossy black 16-bit consoles of the early 90s: black "
-                 "and graphite panels with a hot red accent.",
-        "bg": "#0e0e10", "panel": "#1a1a1d", "text": "#f1f1f3", "muted": "#9c9ca6",
-        "border": "#333338", "accent": "#d3262e", "accent_dk": "#ad1d24", "accent_fg": "#ffffff",
-        "accent_off": "#4e2326", "button": "#2c2c31", "button_hi": "#3a3a40",
-        "button_off": "#202024", "text_off": "#5b5b63", "field": "#121214",
-        "select": "#5a1f24", "select_fg": "#ffffff", "heading": "#242428", "heading_hi": "#303035",
-        "tab": "#202024", "tab_off": "#141416", "odd": "#1f1f23", "cover_bg": "#121214",
-        "trough": "#26262b", "warn": "#f4b740", "bad": "#ff6b6b", "good": "#45c486",
-        "stripe": ["#d3262e", "#6b6b74", "#d3262e", "#6b6b74"],
-        "fonts": ["Arial", "Segoe UI", "DejaVu Sans", "Helvetica"],
-        "title_fonts": ["Arial Black", "Segoe UI Black", "DejaVu Sans"],
-    },
-    "Indigo Cube": {
-        "about": "Inspired by the compact indigo cube console of the early 2000s: deep "
-                 "indigo panels, a soft violet accent and a silver stripe.",
-        "bg": "#1c1838", "panel": "#28224d", "text": "#eceaf8", "muted": "#a7a2cc",
-        "border": "#3d3670", "accent": "#6a57d6", "accent_dk": "#5644bd", "accent_fg": "#ffffff",
-        "accent_off": "#433b78", "button": "#3a3369", "button_hi": "#4a4282",
-        "button_off": "#2e2858", "text_off": "#6a649a", "field": "#211c42",
-        "select": "#4e43a0", "select_fg": "#ffffff", "heading": "#312a5c", "heading_hi": "#3d3670",
-        "tab": "#2e2858", "tab_off": "#221d44", "odd": "#2d2754", "cover_bg": "#211c42",
-        "trough": "#312a5c", "warn": "#f6c453", "bad": "#ff7a85", "good": "#5fd39a",
-        "stripe": ["#7a68e0", "#c4c6d4", "#5a4cc0", "#c4c6d4"],
-        "fonts": ["Segoe UI", "Verdana", "DejaVu Sans", "Helvetica"],
-        "title_fonts": ["Segoe UI Semibold", "Verdana", "DejaVu Sans"],
-    },
     "Arcade Neon": {
         "about": "Inspired by arcade cabinets: a near-black cabinet with neon magenta "
                  "and cyan marquee lights.",
@@ -3640,7 +3532,7 @@ THEMES = {
 
 
 def theme_colors(name: str) -> dict:
-    """Full colour set of a theme: Classic's values for anything the theme leaves out."""
+    """Full colour set of a theme: the default's values for anything it leaves out."""
     t = dict(THEMES[THEME_DEFAULT])
     t.update(THEMES.get(name, {}))
     return t
@@ -3655,9 +3547,9 @@ def pick_font(candidates, available, default: str = None) -> str:
     return default or FONT
 
 
-_classic = theme_colors(THEME_DEFAULT)
-BG, PANEL, ACCENT, ACCENT_DK = (_classic[k] for k in ("bg", "panel", "accent", "accent_dk"))
-TEXT, MUTED, BORDER = _classic["text"], _classic["muted"], _classic["border"]
+_default = theme_colors(THEME_DEFAULT)
+BG, PANEL, ACCENT, ACCENT_DK = (_default[k] for k in ("bg", "panel", "accent", "accent_dk"))
+TEXT, MUTED, BORDER = _default["text"], _default["muted"], _default["border"]
 
 APP_ICON_PNG = (  # 64x64 PNG, base64; regenerate with tools/make_icon.py
     "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAJb0lEQVR42uWbaYxkVRXHf+fe96r3qqK7h54eBlmc"
@@ -3708,37 +3600,6 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
     "dest": ("Will go to", 260, True, "w"),
     "status": ("Status", 230, False, "w"),
 }
-
-
-def draw_theme_preview(c, t: dict, font: str):
-    """Small mock-up of the window in a theme's colours (title, tabs, list, button)."""
-    c.delete("all")
-    W, H = int(c["width"]), int(c["height"])
-    c.configure(bg=t["bg"])
-    c.create_text(12, 16, text="ROM Organizer", anchor="w", fill=t["text"], font=(font, 12, "bold"))
-    for i, col in enumerate(t.get("stripe") or []):
-        n = len(t["stripe"])
-        c.create_rectangle(12 + (W - 24) * i / n, 30, 12 + (W - 24) * (i + 1) / n - 3, 33,
-                           fill=col, outline="")
-    x = 12
-    for i, name in enumerate(("All", "Nintendo", "Sony", "Sega")):
-        w = 22 + 7 * len(name)
-        c.create_rectangle(x, 40, x + w, 60, fill=t["panel"] if i == 1 else t["tab"], outline="")
-        c.create_text(x + w / 2, 50, text=name, fill=t["text"], font=(font, 8))
-        x += w + 2
-    c.create_rectangle(12, 60, W - 12, H - 36, fill=t["panel"], outline="")
-    rows = (("Game one (USA)", None), ("Game two (Europe)", "select"),
-            ("Game three (Japan)", None), ("Duplicate (USA)", "warn"))
-    for i, (txt, kind) in enumerate(rows):
-        y = 68 + i * 20
-        bg = t["select"] if kind == "select" else (t["odd"] if i % 2 else t["panel"])
-        c.create_rectangle(18, y, W - 18, y + 18, fill=bg, outline="")
-        fg = (t["select_fg"] if kind == "select" else t["warn"] if kind == "warn" else t["text"])
-        c.create_text(24, y + 9, text=txt, anchor="w", fill=fg, font=(font, 9))
-    c.create_rectangle(W - 100, H - 30, W - 12, H - 8, fill=t["accent"], outline="")
-    c.create_text(W - 56, H - 19, text="Organize", fill=t["accent_fg"], font=(font, 9, "bold"))
-    c.create_rectangle(12, H - 30, 90, H - 8, fill=t["button"], outline="")
-    c.create_text(51, H - 19, text="Scan", fill=t["text"], font=(font, 9))
 
 
 class App(tk.Tk):
@@ -3926,61 +3787,6 @@ class App(tk.Tk):
         self.cfg["theme"] = name
         self._apply_style(name)
 
-    def open_theme_picker(self):
-        """Scrolling list of themes with a live preview; a click applies the theme."""
-        if getattr(self, "_theme_dlg", None) and self._theme_dlg.winfo_exists():
-            self._theme_dlg.lift()
-            return
-        dlg = self._theme_dlg = tk.Toplevel(self)
-        dlg.title("Themes")
-        dlg.transient(self)
-        dlg.resizable(False, False)
-        dlg.configure(bg=BG)
-        frm = ttk.Frame(dlg, padding=14)
-        frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="Pick a theme. It applies right away and is remembered.",
-                  style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w",
-                                             pady=(0, 8))
-        box = tk.Listbox(frm, activestyle="none", font=(FONT, 11), height=8, width=22,
-                         exportselection=False, highlightthickness=0, borderwidth=0)
-        sb = ttk.Scrollbar(frm, orient="vertical", command=box.yview)
-        box.configure(yscrollcommand=sb.set)
-        box.grid(row=1, column=0, sticky="ns")
-        sb.grid(row=1, column=1, sticky="ns", padx=(0, 12))
-        prev = tk.Canvas(frm, width=300, height=190, highlightthickness=0)
-        prev.grid(row=1, column=2, sticky="n")
-        about = tk.StringVar()
-        ttk.Label(frm, textvariable=about, style="Muted.TLabel", wraplength=480).grid(
-            row=2, column=0, columnspan=3, sticky="w", pady=(10, 0))
-        names = list(THEMES)
-        for n in names:
-            box.insert("end", n)
-
-        def show(name):
-            draw_theme_preview(prev, theme_colors(name), FONT)
-            about.set(THEMES[name].get("about", ""))
-
-        def pick(_e=None):
-            sel = box.curselection()
-            if not sel:
-                return
-            name = names[sel[0]]
-            self.set_theme(name)
-            dlg.configure(bg=BG)
-            box.configure(background=self.colors["field"], foreground=TEXT,
-                          selectbackground=self.colors["select"],
-                          selectforeground=self.colors["select_fg"])
-            show(name)
-
-        box.bind("<<ListboxSelect>>", pick)
-        i = names.index(self.theme)
-        box.selection_set(i)
-        box.see(i)
-        box.configure(background=self.colors["field"], foreground=TEXT)
-        show(self.theme)
-        ttk.Button(frm, text="Close", command=dlg.destroy).grid(row=3, column=2, sticky="e",
-                                                                pady=(12, 0))
-
     # ---- layout -----------------------------------------------------------
     def _build_ui(self):
         outer = ttk.Frame(self, padding=18)
@@ -3991,7 +3797,8 @@ class App(tk.Tk):
         ttk.Label(head, text="ROM Organizer", style="Title.TLabel").pack(side="left")
         ttk.Label(head, text="One App 4 All",
                   style="Muted.TLabel").pack(side="left", padx=14, pady=(8, 0))
-        ttk.Button(head, text="Theme...", command=self.open_theme_picker).pack(side="right")
+        self.covers_online_var = tk.BooleanVar(value=self.cfg.get("covers_online", False))
+        self._build_settings_menu(head)
         self.stripe = tk.Canvas(outer, height=4, highlightthickness=0, bg=BG)
         self.stripe.pack(fill="x", pady=(8, 0))
         self.stripe.bind("<Configure>", self._draw_stripe)
@@ -4245,34 +4052,30 @@ class App(tk.Tk):
     COVER_W = 230  # width of the cover panel; the picture uses the height that's free
 
     def _build_cover_panel(self, cov):
-        ttk.Label(cov, text="Cover", style="Section.TLabel").pack(side="top", anchor="w",
-                                                                  pady=(0, 6))
-        # packed bottom-up so the buttons always show and the picture takes what's left
-        ttk.Label(cov, text="From libretro-thumbnails; each is saved on this PC.",
-                  style="CardMuted.TLabel", wraplength=self.COVER_W).pack(side="bottom", anchor="w")
-        self.covers_online_var = tk.BooleanVar(value=self.cfg.get("covers_online", False))
-        ttk.Checkbutton(cov, text="Look up covers online", variable=self.covers_online_var,
-                        style="Card.TCheckbutton").pack(side="bottom", anchor="w", pady=(10, 0))
-        row3 = ttk.Frame(cov, style="Card.TFrame")
-        row3.pack(side="bottom", fill="x", pady=(6, 0))
-        self.covers_all_btn = ttk.Button(row3, text="Covers for list", command=self.get_all_covers)
-        self.covers_all_btn.pack(side="left")
-        row2 = ttk.Frame(cov, style="Card.TFrame")
-        row2.pack(side="bottom", fill="x", pady=(6, 0))
-        ttk.Button(row2, text="Find cover", command=self.find_cover_now).pack(side="left")
-        ttk.Button(row2, text="Search cover...", command=self.search_cover
-                   ).pack(side="left", padx=(6, 0))
-        row = ttk.Frame(cov, style="Card.TFrame")
-        row.pack(side="bottom", fill="x")
-        ttk.Button(row, text="Set from file...", command=self.set_cover_from_file
-                   ).pack(side="left")
-        ttk.Button(row, text="Remove", command=self.remove_cover).pack(side="left", padx=(6, 0))
-        self.cover_title_var = tk.StringVar()
+        # the header shows the selected game's name; online lookup lives in Settings
+        self.cover_title_var = tk.StringVar(value="Cover")
         self.cover_src_var = tk.StringVar()
-        ttk.Label(cov, textvariable=self.cover_src_var, style="CardMuted.TLabel",
-                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(2, 8))
         ttk.Label(cov, textvariable=self.cover_title_var, style="Section.TLabel",
-                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(8, 0))
+                  wraplength=self.COVER_W).pack(side="top", anchor="w", pady=(0, 6))
+        # packed bottom-up so the buttons always show and the picture takes what's left
+        # one row of buttons so the picture keeps as much height as possible
+        btns = ttk.Frame(cov, style="Card.TFrame")
+        btns.pack(side="bottom", fill="x", pady=(6, 0))
+        btns.columnconfigure((0, 1), weight=1, uniform="cov")
+        ttk.Button(btns, text="Find cover", command=self.find_cover_now).grid(
+            row=0, column=0, sticky="ew", padx=(0, 3))
+        more = ttk.Menubutton(btns, text="More")
+        more.grid(row=0, column=1, sticky="ew", padx=(3, 0))
+        m = tk.Menu(more, tearoff=0)
+        more["menu"] = m
+        m.add_command(label="Search cover...", command=self.search_cover)
+        m.add_command(label="Set from file...", command=self.set_cover_from_file)
+        m.add_command(label="Remove cover", command=self.remove_cover)
+        m.add_separator()
+        m.add_command(label="Covers for the whole list", command=self.get_all_covers)
+        self.covers_more_btn, self.covers_menu = more, m
+        ttk.Label(cov, textvariable=self.cover_src_var, style="CardMuted.TLabel",
+                  wraplength=self.COVER_W).pack(side="bottom", anchor="w", pady=(4, 0))
         self.cover_box = tk.Frame(cov, width=self.COVER_W, height=120, bg=self.colors["cover_bg"],
                                   highlightthickness=1, highlightbackground=BORDER)
         self.cover_box.pack(side="top", fill="both", expand=True)
@@ -4282,6 +4085,33 @@ class App(tk.Tk):
         self.cover_label.pack(fill="both", expand=True)
         self._cover_path, self._cover_size, self._resize_job = None, None, None
         self.cover_box.bind("<Configure>", self._on_cover_resize)
+
+    def _build_settings_menu(self, head):
+        """Settings drop-down at the top right (replaces the old theme picker)."""
+        btn = self.settings_btn = ttk.Menubutton(head, text="Settings")
+        btn.pack(side="right")
+        m = self.settings_menu = tk.Menu(btn, tearoff=0)
+        btn["menu"] = m
+        m.add_checkbutton(label="Look up covers online (libretro-thumbnails)",
+                          variable=self.covers_online_var)
+        m.add_command(label="Open covers folder", command=self.open_covers_folder)
+        m.add_separator()
+        m.add_command(label="Switch NSZ settings...", command=self.open_switch_tools)
+        m.add_separator()
+        m.add_command(label=f"About {APP_NAME}", command=self.show_about)
+
+    def open_covers_folder(self):
+        try:
+            self.covers.root.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        self._open_folder(self.covers.root)
+
+    def show_about(self):
+        messagebox.showinfo(APP_NAME, f"{APP_NAME} {APP_VERSION}\nOne App 4 All\n\n"
+                            "Source: https://github.com/EKADDICt/roms-manager\n\n"
+                            "Online covers come from libretro-thumbnails and are saved "
+                            "on this PC.")
 
     def _on_cover_resize(self, e):
         size = (e.width, e.height)
@@ -4318,8 +4148,11 @@ class App(tk.Tk):
         self._cover_size = (self.cover_box.winfo_width(), self.cover_box.winfo_height())
         w, h = max(self._cover_size[0] - 6, 60), max(self._cover_size[1] - 6, 60)
         Image = _pil()
-        if Image is not None:
+        try:
             from PIL import ImageTk
+        except ImportError:  # Pillow without its Tk part: fall back to Tk's own PNG reader
+            Image = None
+        if Image is not None:
             im = Image.open(path)
             im.thumbnail((w, h))
             return ImageTk.PhotoImage(im)
@@ -4335,7 +4168,7 @@ class App(tk.Tk):
             self.after_cancel(self._cover_job)
             self._cover_job = None
         if rom is None:
-            self.cover_title_var.set("")
+            self.cover_title_var.set("Cover")
             self._display_cover(None, "")
             self.cover_label.config(text="Select a game")
             return
@@ -4400,8 +4233,8 @@ class App(tk.Tk):
         key = self.covers.key(rom)
         if self.covers.path(key):
             self._show_cover(rom)
-            self.cover_src_var.set(self.cover_src_var.get() + " - press Remove first to look "
-                                   "for a different one")
+            self.cover_src_var.set(self.cover_src_var.get() + " - use More > Remove cover first "
+                                   "to look for a different one")
             return
         self._show_cover(rom, force=True)
 
@@ -4559,9 +4392,9 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn,
-                  self.covers_all_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn):
             b.config(state=state)
+        self.covers_menu.entryconfigure("Covers for the whole list", state=state)
         self.progress.stop()
         self.progress.config(mode="indeterminate" if (busy and indeterminate) else "determinate",
                              value=0)
@@ -5134,9 +4967,10 @@ class App(tk.Tk):
 
     def show_in_folder(self):
         sel = self._selected_roms()
-        if not sel:
-            return
-        folder = sel[0].path.parent
+        if sel:
+            self._open_folder(sel[0].path.parent)
+
+    def _open_folder(self, folder):
         try:
             if sys.platform.startswith("win"):
                 os.startfile(folder)  # type: ignore[attr-defined]
