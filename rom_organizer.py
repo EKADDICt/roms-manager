@@ -62,6 +62,7 @@ import queue
 import re
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -3080,7 +3081,8 @@ def read_switch_control(path: Path, keys_path) -> dict:
                 key = _ecb_dec(kak, hdr[0x300:0x340])[0x20:0x30]
             # section 0 of a Control NCA: RomFS (IVFC), AES-CTR
             fsh = hdr[0x400:0x600]
-            if fsh[0x3] != 0 or fsh[0x4] != 3 or fsh[0x8:0xC] != b"IVFC":
+            # FS type 0 = RomFS, hash type 3 = hierarchical integrity (IVFC), crypto 3 = CTR
+            if fsh[0x2] != 0 or fsh[0x3] != 3 or fsh[0x4] != 3 or fsh[0x8:0xC] != b"IVFC":
                 raise SwitchIconError("unexpected Control NCA layout")
             sec_start = int.from_bytes(hdr[0x240:0x244], "little") * 0x200
             romfs = sec_start + int.from_bytes(fsh[0x18 + 5 * 0x18:0x20 + 5 * 0x18], "little")
@@ -3128,6 +3130,475 @@ def read_switch_control(path: Path, keys_path) -> dict:
     except (OSError, ValueError, IndexError, KeyError) as e:
         raise SwitchIconError(f"couldn't read the file ({e.__class__.__name__})")
 
+
+# ---- Nintendo Switch: NCA integrity check (originals vs modified / corrupted) ------
+# What is checked, for every NCA in an NSP / XCI (and NSZ / XCZ where possible):
+#  1. the NCA header signature (RSA-2048-PSS, SHA-256) against Nintendo's public
+#     "fixed key" - the same check the console and hactool do. Any edit to the
+#     header (title rights removed, key generation lowered, re-keyed...) breaks it.
+#  2. the SHA-256 of each section's FS header against the hash in the signed header.
+#  3. the Meta NCA's CNMT: its section is decrypted and its hash table checked
+#     against the signed master hash, then the CNMT lists the SHA-256 and size of
+#     every other NCA of the title, which are compared with the files.
+#  4. XCI only: the HFS0 'secure' partition's own hashes of each entry.
+# Signatures + hashes chain up to Nintendo's key, so a file that passes everything
+# has every NCA exactly as Nintendo built it. What it can't prove: tickets and
+# certificates aren't checked, NCZ (compressed) content can't be hashed without
+# decompressing it, and a dump can pass while still being a "modified" release in
+# a looser sense (e.g. an NSP rebuilt from an XCI, extra non-NCA files, a different
+# ticket). The public moduli below come from hactool and Atmosphere (they match).
+NCA_HDR_MODULI = (  # NCA header "fixed key" signature, retail, generations 0 and 1
+    bytes.fromhex(
+        "bfbe406cf4a780e9f07d0c99611d772f96bc4b9e58381b03abb175499f2b4d58"
+        "34b005a37522be1a3f0373ac7068d116b904465eb707912f078b26def60007b2"
+        "b451f80d0a5e58adebbc9ad649b964efa782b5cf6d7013b00f85f6a908aa4d67"
+        "6687fa89ff7590181e6b3de98a68c92604d980ce3f5e92ce01ff063bf2c1a90c"
+        "ce026f16bc92420a4164cd52b6344daec02edea4df27683cc1a060ad43f3fc86"
+        "c13e6c46f77c299ffafdf0e3ce64e735f2f656566f6df1e242b08340a5c3202b"
+        "cc9aaecaed4d7030a8701c70fd1363290279ead2a7af3528321c7be62f1aaa40"
+        "7e328c2742fe8278ec0debe6834b6d8104401a9e9a67f67229fa04f09de4f403"),
+    bytes.fromhex(
+        "ade3e1fa0435e5b6dd49ea8929b1ffb643dfca96a04a13df43d9949796436548"
+        "705833a27d357b96745e0b5c32181424c258b36c227aa1b7cb90a7a3f97d4516"
+        "a5c8ed8fad395e9e4b51687df80c35c63f91ae44a592300d46f840ffd0ff06d2"
+        "1c7f9618dcb71d663ed173bc158a2f94f300c183f1cdd78188abdf8cef97dd1b"
+        "175f58f69ae9e8c22f3815f52107f837905d2e024024150d25b7265d09cc4cf4"
+        "f21b94705a9eeeed7777d45199f5dc761ee36c8cd112d457d1b683e4e4fedae9"
+        "b43b33e5378adfb57f89f19b9eb015b23afeea61845b7d4b23120b8312f2226b"
+        "b922964b260b635e965752a3676422cad0563e74b5981f0df8b334e698685aad"),
+)
+NCA_ORIGINAL, NCA_MODIFIED, NCA_CORRUPTED, NCA_UNCHECKED = (
+    "Original", "Modified", "Corrupted", "Not fully checked")
+NCA_SORT_DIRS = {NCA_ORIGINAL: "Original", NCA_MODIFIED: "Modified or corrupted",
+                 NCA_CORRUPTED: "Modified or corrupted"}
+NCA_CHECK_EXT = {".nsp", ".xci", ".nsz", ".xcz"}
+_NCA_META = 1
+_CNMT_DELTA = 6           # delta fragments: listed in update CNMTs, usually left out of NSPs
+_NCA_META_MAX = 32 << 20  # a Meta NCA section is a few KB; refuse anything absurd
+NCA_TYPE_NAMES = {0: "Program", 1: "Meta", 2: "Control", 3: "Manual", 4: "Data",
+                  5: "PublicData"}
+CNMT_TYPE_NAMES = {0: "Meta", 1: "Program", 2: "Data", 3: "Control", 4: "HtmlDocument",
+                   5: "LegalInformation", 6: "DeltaFragment"}
+
+
+@dataclass
+class NcaCheck:
+    """Result of check_switch_file for one Switch file."""
+    path: Path
+    verdict: str = NCA_UNCHECKED
+    modified: list = field(default_factory=list)   # reasons it was changed on purpose
+    corrupted: list = field(default_factory=list)  # reasons the data is damaged
+    unchecked: list = field(default_factory=list)  # what couldn't be verified, and why
+    notes: list = field(default_factory=list)      # harmless remarks
+    ncas: list = field(default_factory=list)       # one line per NCA for the report
+
+    def finish(self):
+        self.verdict = (NCA_MODIFIED if self.modified else NCA_CORRUPTED if self.corrupted
+                        else NCA_UNCHECKED if self.unchecked else NCA_ORIGINAL)
+        return self
+
+    def report(self) -> str:
+        out = [f"== {self.path.name} ==", f"Result: {self.verdict}"]
+        for title, items in (("Modified", self.modified), ("Corrupted", self.corrupted),
+                             ("Not checked", self.unchecked), ("Notes", self.notes)):
+            out += [f"  {title}: {x}" for x in items]
+        out += [f"  {x}" for x in self.ncas]
+        return "\n".join(out)
+
+
+def nca_header_signature_ok(hdr: bytes, moduli=None) -> bool:
+    """RSA-2048-PSS (SHA-256, MGF1-SHA-256, 32-byte salt) over header bytes 0x200-0x3FF,
+    with the fixed-key modulus picked by the header's signature key generation (0x221)."""
+    moduli = NCA_HDR_MODULI if moduli is None else moduli
+    gen = hdr[0x221]
+    if gen >= len(moduli):
+        return False
+    try:
+        from Crypto.PublicKey import RSA
+        from Crypto.Signature import pss
+        from Crypto.Hash import SHA256
+    except ImportError:
+        from Cryptodome.PublicKey import RSA
+        from Cryptodome.Signature import pss
+        from Cryptodome.Hash import SHA256
+    key = RSA.construct((int.from_bytes(moduli[gen], "big"), 65537))
+    try:
+        pss.new(key, salt_bytes=32).verify(SHA256.new(bytes(hdr[0x200:0x400])),
+                                           bytes(hdr[0:0x100]))
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
+def _xci_secure(f):
+    """(offset of the secure HFS0, {name: (offset, size, hashed size, sha256)}) or (None, {})."""
+    for start in (0, 0x1000):
+        f.seek(start + 0x100)
+        h = f.read(0x40)
+        if h[:4] != b"HEAD":
+            continue
+        root = start + int.from_bytes(h[0x30:0x38], "little")
+        parts = _hfs0_entries(f, root)
+        if "secure" not in parts:
+            continue
+        base = parts["secure"][0]
+        f.seek(base)
+        hh = f.read(16)
+        count, strsz = int.from_bytes(hh[4:8], "little"), int.from_bytes(hh[8:12], "little")
+        if hh[:4] != b"HFS0" or count > _SW_MAX_ENTRIES or strsz > 1 << 20:
+            return base, {}
+        table, strings = f.read(count * 0x40), f.read(strsz)
+        data = base + 16 + count * 0x40 + strsz
+        out = {}
+        for i in range(count):
+            e = table[i * 0x40:(i + 1) * 0x40]
+            no = int.from_bytes(e[16:20], "little")
+            name = strings[no:strings.find(b"\0", no)].decode("utf-8", "replace")
+            out[name] = (data + int.from_bytes(e[0:8], "little"), int.from_bytes(e[8:16], "little"),
+                         int.from_bytes(e[20:24], "little"), e[32:64])
+        return base, out
+    return None, {}
+
+
+def _nca_section_key(hdr: bytes, keys: dict):
+    """AES-CTR key of a key-area NCA (no rights ID), or raise SwitchIconError."""
+    gen = max(hdr[0x206], hdr[0x220])
+    gen = gen - 1 if gen > 0 else 0
+    kind = ("key_area_key_application", "key_area_key_ocean",
+            "key_area_key_system")[min(hdr[0x207], 2)]
+    kak = _derived_key(keys, kind, gen)
+    if not kak:
+        raise SwitchIconError(f"master_key_{gen:02x} missing from your keys (update prod.keys)")
+    return _ecb_dec(kak, hdr[0x300:0x340])[0x20:0x30]
+
+
+def _parse_cnmt(data: bytes) -> dict:
+    """CNMT -> {"title_id", "version", "records": {nca id hex: (sha256, size, type)}}."""
+    if len(data) < 0x20:
+        raise ValueError("CNMT too short")
+    ext = int.from_bytes(data[0xE:0x10], "little")
+    count = int.from_bytes(data[0x10:0x12], "little")
+    pos, recs = 0x20 + ext, {}
+    for _ in range(count):
+        r = data[pos:pos + 0x38]
+        if len(r) < 0x38:
+            raise ValueError("CNMT cut short")
+        recs[r[0x20:0x30].hex()] = (r[0:0x20], int.from_bytes(r[0x30:0x36], "little"), r[0x36])
+        pos += 0x38
+    return {"title_id": int.from_bytes(data[0:8], "little"),
+            "version": int.from_bytes(data[8:12], "little"), "records": recs}
+
+
+def _read_meta_cnmt(f, off: int, hdr: bytes, keys: dict) -> dict:
+    """Decrypt section 0 of a Meta NCA, check its hash table against the signed master
+    hash, and parse the .cnmt inside. Raises ValueError (damaged) / SwitchIconError (keys)."""
+    fsh = hdr[0x400:0x600]
+    if fsh[2] != 1 or fsh[3] != 2 or fsh[4] not in (1, 3):
+        raise ValueError("unexpected Meta NCA layout")
+    master, block = fsh[0x08:0x28], int.from_bytes(fsh[0x28:0x2C], "little")
+    ht_off, ht_size, p_off, p_size = (int.from_bytes(fsh[i:i + 8], "little")
+                                      for i in (0x30, 0x38, 0x40, 0x48))
+    sec_start = int.from_bytes(hdr[0x240:0x244], "little") * 0x200
+    if block == 0 or ht_size > _NCA_META_MAX or p_size > _NCA_META_MAX \
+            or ht_size < 32 * ((p_size + block - 1) // block):
+        raise ValueError("unexpected Meta NCA layout")
+    if fsh[4] == 3:
+        key, ctr_hi = _nca_section_key(hdr, keys), fsh[0x140:0x148][::-1]
+        rd = lambda o, n: _ctr_read(f, key, ctr_hi, off, o, n)
+    else:
+        def rd(o, n):
+            f.seek(off + o)
+            return f.read(n)
+    table = rd(sec_start + ht_off, ht_size)
+    if hashlib.sha256(table).digest() != master:
+        raise ValueError("Meta NCA hash table doesn't match its signed master hash")
+    pfs = rd(sec_start + p_off, p_size)
+    if len(pfs) != p_size:
+        raise ValueError("Meta NCA is cut short")
+    for i in range(0, p_size, block):
+        if hashlib.sha256(pfs[i:i + block]).digest() != table[(i // block) * 32:(i // block + 1) * 32]:
+            raise ValueError("Meta NCA data doesn't match its hash table")
+    import io
+    entries = _pfs0_entries(io.BytesIO(pfs), 0)
+    cnmt = [v for n, v in entries.items() if n.lower().endswith(".cnmt")]
+    if not cnmt:
+        raise ValueError("no .cnmt inside the Meta NCA")
+    o, n = cnmt[0]
+    return _parse_cnmt(pfs[o:o + n])
+
+
+def _hash_range(f, off: int, size: int, progress=None, cancel=None, chunk=8 << 20):
+    """SHA-256 of size bytes at off; None if stopped. progress(bytes done)."""
+    h = hashlib.sha256()
+    f.seek(off)
+    done = 0
+    while done < size:
+        if cancel is not None and cancel.is_set():
+            return None
+        b = f.read(min(chunk, size - done))
+        if not b:
+            break
+        h.update(b)
+        done += len(b)
+        if progress:
+            progress(len(b))
+    return h.digest()
+
+
+def check_switch_file(path: Path, keys_path, progress=None, cancel=None, moduli=None) -> NcaCheck:
+    """Check every NCA of an NSP / NSZ / XCI / XCZ against Nintendo's signatures and
+    hashes (see the comment above). progress(fraction 0..1). Returns an NcaCheck; its
+    verdict is "Stopped" when cancel was set."""
+    res = NcaCheck(Path(path))
+    if not keys_path:
+        res.unchecked.append("needs your prod.keys (set it in Switch NSZ settings)")
+        return res.finish()
+    keys = load_switch_keys(keys_path)
+    hk = keys.get("header_key")
+    if not hk or len(hk) != 32:
+        res.unchecked.append(f"header_key missing from {Path(keys_path).name}")
+        return res.finish()
+    try:
+        _aes()
+        nca_header_signature_ok(bytes(0x400), moduli)  # pycryptodome's RSA is there
+    except (SwitchIconError, ImportError) as e:
+        res.unchecked.append(str(e) if isinstance(e, SwitchIconError)
+                             else "needs nsz installed (pip install nsz)")
+        return res.finish()
+    try:
+        fsize = os.path.getsize(path)
+        with open(path, "rb") as f:
+            _check_switch(f, fsize, res, keys, hk, progress, cancel, moduli)
+    except OSError as e:
+        res.corrupted.append(f"couldn't read the file ({e.strerror or e.__class__.__name__})")
+    except (ValueError, IndexError, KeyError) as e:
+        res.corrupted.append(f"unreadable structure ({e})")
+    if cancel is not None and cancel.is_set():
+        res.verdict = "Stopped"
+        return res
+    return res.finish()
+
+
+def _check_switch(f, fsize, res, keys, hk, progress, cancel, moduli):
+    f.seek(0)
+    is_pfs = f.read(4) == b"PFS0"
+    hfs_hashes = {}
+    if is_pfs:
+        files = _pfs0_entries(f, 0)
+    else:
+        _base, hfs_hashes = _xci_secure(f)
+        files = {n: (v[0], v[1]) for n, v in hfs_hashes.items()}
+    if not files:
+        res.corrupted.append("not a readable NSP / NSZ / XCI / XCZ (container header damaged?)")
+        return
+    for name, (off, size) in files.items():
+        if off + size > fsize:
+            res.corrupted.append(f"{name}: cut short (file truncated, "
+                                 f"{human(off + size - fsize)} missing)")
+    ncas = {n: v for n, v in files.items()
+            if n.lower().endswith((".nca", ".ncz")) and v[0] + v[1] <= fsize}
+    if not ncas:
+        res.corrupted.append("no NCA inside")
+        return
+    total = sum(v[1] for n, v in ncas.items() if n.lower().endswith(".nca")) or 1
+    done = [0]
+
+    def tick(n):
+        done[0] += n
+        if progress:
+            progress(min(done[0] / total, 1.0))
+
+    # XCI: the secure partition's own hash of the start of each entry (not for XCZ,
+    # where nsz rewrote the entries)
+    if any(n.lower().endswith(".ncz") for n in ncas):
+        hfs_hashes = {}
+    for name, (off, size, hsize, digest) in hfs_hashes.items():
+        if name in ncas and 0 < hsize <= size and not name.lower().endswith(".ncz"):
+            f.seek(off)
+            if hashlib.sha256(f.read(hsize)).digest() != digest:
+                res.corrupted.append(f"{name}: doesn't match the XCI partition hash")
+
+    headers, cnmts, meta_failed = {}, [], False
+    for name, (off, size) in sorted(ncas.items()):
+        if size < 0xC00:
+            res.corrupted.append(f"{name}: too small to be an NCA")
+            continue
+        f.seek(off)
+        hdr = _xts_decrypt(hk, f.read(0xC00))
+        if hdr[0x200:0x204] not in (b"NCA3", b"NCA2"):
+            res.corrupted.append(f"{name}: header can't be decrypted (damaged, or not "
+                                 "made with your header_key)")
+            continue
+        headers[name] = hdr
+        ctype = hdr[0x205]
+        line = f"{name}: {NCA_TYPE_NAMES.get(ctype, f'type {ctype}')} NCA"
+        if nca_header_signature_ok(hdr, moduli):
+            line += ", signature OK"
+        else:
+            line += ", signature FAILED"
+            res.modified.append(f"{name}: header signature doesn't match Nintendo's key "
+                                "(header edited - e.g. title rights removed or key generation "
+                                "changed - or damaged)")
+        if hdr[0x200:0x204] == b"NCA3":
+            for i in range(4):
+                start, end = struct.unpack_from("<II", hdr, 0x240 + i * 0x10)
+                if not end:
+                    continue
+                want = hdr[0x280 + i * 0x20:0x2A0 + i * 0x20]
+                if hashlib.sha256(hdr[0x400 + i * 0x200:0x600 + i * 0x200]).digest() != want:
+                    res.corrupted.append(f"{name}: section {i} header doesn't match its "
+                                         "signed hash")
+        else:
+            res.notes.append(f"{name}: old NCA2 format, section headers not checked")
+        if name.lower().endswith(".nca"):
+            declared = int.from_bytes(hdr[0x208:0x210], "little")
+            if declared != size:
+                res.corrupted.append(f"{name}: is {human(size)} but its header says "
+                                     f"{human(declared)}")
+        res.ncas.append(line)
+        if ctype == _NCA_META:
+            try:
+                cnmts.append((name, _read_meta_cnmt(f, off, hdr, keys)))
+            except SwitchIconError as e:
+                meta_failed = True
+                res.unchecked.append(f"{name}: CNMT not read: {e}")
+            except (ValueError, IndexError) as e:
+                meta_failed = True
+                res.corrupted.append(f"{name}: {e}")
+        if cancel is not None and cancel.is_set():
+            return
+    if not cnmts:
+        if not any(h[0x205] == _NCA_META for h in headers.values()):
+            res.corrupted.append("no Meta NCA (.cnmt.nca): the dump is incomplete")
+        if not res.unchecked:
+            res.unchecked.append("NCA contents not hashed (no readable CNMT)")
+        return
+
+    listed = {}
+    for meta_name, c in cnmts:
+        for nid, rec in c["records"].items():
+            listed[nid] = rec
+    metas = {n for n, _c in cnmts}
+    present = {}
+    for name in ncas:
+        stem = name.rsplit("/", 1)[-1].lower()
+        for suf in (".cnmt.nca", ".nca", ".ncz"):
+            if stem.endswith(suf):
+                stem = stem[:-len(suf)]
+                break
+        present[stem] = name
+    for nid, (digest, rsize, rtype) in listed.items():
+        name = present.get(nid)
+        if name is None:
+            if rtype != _CNMT_DELTA:
+                res.corrupted.append(f"{nid}.nca ({CNMT_TYPE_NAMES.get(rtype, rtype)}) is "
+                                     "listed in the CNMT but missing")
+            continue
+        off, size = ncas[name]
+        if name.lower().endswith(".ncz"):
+            res.unchecked.append(f"{name}: compressed (NCZ), content not hashed - use "
+                                 "Verify (nsz) for that")
+            continue
+        if size != rsize:
+            res.corrupted.append(f"{name}: is {human(size)}, the CNMT says {human(rsize)}")
+            tick(size)
+            continue
+        got = _hash_range(f, off, size, tick, cancel)
+        if got is None:
+            return
+        if got != digest:
+            res.corrupted.append(f"{name}: content doesn't match the SHA-256 in the CNMT")
+    for stem, name in present.items():
+        if name in metas or stem in listed:
+            continue
+        if name in headers and headers[name][0x205] == _NCA_META:
+            continue  # its CNMT couldn't be read: already reported
+        if meta_failed:  # it may belong to the title whose CNMT couldn't be read
+            res.unchecked.append(f"{name}: not hashed (its CNMT may be the unreadable one)")
+            continue
+        res.modified.append(f"{name}: not listed in any CNMT (extra NCA added)")
+    for name in metas:  # a Meta NCA is named after the start of its own SHA-256
+        off, size = ncas[name]
+        got = _hash_range(f, off, size, tick, cancel)
+        if got is None:
+            return
+        stem = name.rsplit("/", 1)[-1].lower().split(".")[0]
+        if re.fullmatch(r"[0-9a-f]{32}", stem) and got[:16].hex() != stem:
+            res.notes.append(f"{name}: file name isn't its hash (renamed; harmless)")
+
+
+def nca_check_worker(paths: list, keys_path, q, cancel=None, moduli=None):
+    """Background job for the GUI:
+      ("nca_progress", index, total, file name, percent)
+      ("nca_done", [NcaCheck], stopped)"""
+    results, stopped = [], False
+    for i, p in enumerate(paths, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
+        q.put(("nca_progress", i, len(paths), p.name, 0.0))
+        last = [0.0]
+
+        def prog(frac, i=i, p=p):
+            if frac - last[0] >= 0.01 or frac >= 1.0:
+                last[0] = frac
+                q.put(("nca_progress", i, len(paths), p.name, frac * 100))
+
+        try:
+            r = check_switch_file(p, keys_path, prog, cancel, moduli)
+        except Exception as e:  # never kill the worker on one bad file
+            r = NcaCheck(p)
+            r.unchecked.append(f"check failed ({e.__class__.__name__}: {e})")
+            r.finish()
+        if r.verdict == "Stopped":
+            stopped = True
+            break
+        results.append(r)
+    q.put(("nca_done", results, stopped))
+
+
+def nca_sort_plan(results: list, dest=None) -> list:
+    """[(source, target)] moving each checked file into "Original" or "Modified or
+    corrupted" - inside `dest`, or next to the file when dest is None. Files that
+    weren't fully checked stay where they are."""
+    plan = []
+    for r in results:
+        sub = NCA_SORT_DIRS.get(r.verdict)
+        if not sub:
+            continue
+        base = Path(dest) if dest else r.path.parent
+        if r.path.parent.name in NCA_SORT_DIRS.values() and not dest:
+            base = r.path.parent.parent  # re-checking an already sorted file
+        target = base / sub / r.path.name
+        if target != r.path:
+            plan.append((r.path, target))
+    return plan
+
+
+def nca_sort_worker(plan: list, mode: str, q, cancel=None):
+    """Move / copy per plan, reporting like organize_worker so Undo works:
+    ("org_progress", i, total) then ("org_done", log, errors, skipped, root, mode, stopped)."""
+    log, errors, stopped, total = [], [], False, len(plan)
+    for i, (src, dst) in enumerate(plan, 1):
+        if cancel is not None and cancel.is_set():
+            stopped = True
+            break
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst = unique_file(dst)
+            if mode == "move":
+                shutil.move(str(src), str(dst))
+            else:
+                shutil.copy2(src, dst)
+            log.append({"op": mode, "src": str(src), "dst": str(dst)})
+        except Exception as e:
+            errors.append(f"{src.name}: {e}")
+        q.put(("org_progress", i, total))
+    try:
+        root = os.path.commonpath([str(p) for s, d in plan for p in (s.parent, d.parent.parent)])
+    except ValueError:  # different drives
+        root = str(plan[0][1].parent.parent) if plan else ""
+    q.put(("org_done", log, errors, 0, root, mode, stopped))
 
 
 def local_cover_file(path: Path):
@@ -3488,6 +3959,7 @@ def run_selftest_covers() -> int:
         size = (photo.width(), photo.height())
         root.destroy()
         _aes()  # Switch icons: pycryptodome must be bundled too
+        nca_header_signature_ok(bytes(0x400))  # NCA check: pycryptodome's RSA-PSS too
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
@@ -3919,9 +4391,12 @@ class App(tk.Tk):
         self.compress_btn.pack(side="left", padx=(16, 0))
         self.nsz_btn = ttk.Button(bar, text="Switch NSZ...", command=self.open_switch_tools)
         self.nsz_btn.pack(side="left", padx=(8, 0))
-        self._switch_btns = (self.compress_btn, self.nsz_btn)
         self.count_var = tk.StringVar()
         ttk.Label(fbar, textvariable=self.count_var, style="CardMuted.TLabel").pack(side="right")
+        # second row, under the other Switch buttons (the first row is full)
+        self.nca_btn = ttk.Button(fbar, text="Check NCAs...", command=self.open_nca_check)
+        self.nca_btn.pack(side="right", padx=(0, 16))
+        self._switch_btns = (self.compress_btn, self.nsz_btn, self.nca_btn)
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -3956,6 +4431,8 @@ class App(tk.Tk):
                           ("decompress", "Switch: decompress to NSP / XCI"),
                           ("verify", "Switch: verify"), ("info", "Switch: show info")):
             self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
+        self.menu.add_command(label="Switch: check NCA integrity / sort...",
+                              command=self.open_nca_check)
         self.menu.add_separator()
         self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
         self.menu.add_command(label="Find cover", command=self.find_cover_now)
@@ -4097,6 +4574,7 @@ class App(tk.Tk):
         m.add_command(label="Open covers folder", command=self.open_covers_folder)
         m.add_separator()
         m.add_command(label="Switch NSZ settings...", command=self.open_switch_tools)
+        m.add_command(label="Switch NCA integrity check...", command=self.open_nca_check)
         m.add_separator()
         m.add_command(label=f"About {APP_NAME}", command=self.show_about)
 
@@ -4392,7 +4870,8 @@ class App(tk.Tk):
             self.cancel.clear()
         self.stop_btn.config(state="normal" if busy else "disabled")
         state = "disabled" if busy else "normal"
-        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn):
+        for b in (self.scan_btn, self.org_btn, self.dup_btn, self.nsz_btn, self.compress_btn,
+                  self.nca_btn):
             b.config(state=state)
         self.covers_menu.entryconfigure("Covers for the whole list", state=state)
         self.progress.stop()
@@ -5455,6 +5934,130 @@ class App(tk.Tk):
         threading.Thread(target=nsz_worker, args=(action, paths, run, self.q, self.cancel, cmd),
                          daemon=True).start()
 
+    # ---- Nintendo Switch: NCA integrity check + sort -------------------------
+    def _nca_opts(self) -> dict:
+        o = {"sort": False, "mode": "move", "dest": ""}
+        o.update(self.cfg.get("nca_check", {}))
+        return o
+
+    def open_nca_check(self):
+        """Check NSP / XCI (and NSZ / XCZ headers) for modified or corrupted NCAs, then
+        optionally sort them into Original / Modified or corrupted folders."""
+        if self.busy:
+            return
+        opts = self._nca_opts()
+        dlg = tk.Toplevel(self)
+        dlg.title("Nintendo Switch - NCA integrity")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="Checks every NCA against Nintendo's signature and the hashes "
+                  "in the game's own metadata (CNMT), with your prod.keys. Files that pass "
+                  "everything are Original; an edited header or an extra NCA is Modified; "
+                  "a wrong hash, a wrong size, a missing NCA or a cut-short file is "
+                  "Corrupted. NSZ / XCZ: only headers and the CNMT can be checked (use "
+                  "Verify in Switch NSZ... for their contents).",
+                  style="Muted.TLabel", wraplength=560, justify="left").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+        paths, sel = self._switch_targets()
+        paths = [p for p in paths if p.suffix.lower() in NCA_CHECK_EXT]
+        keys = find_keys(self._nsz_opts()["keys"])
+        ttk.Label(frm, text=(f"{len(paths):,} {'selected' if sel else 'listed'} Switch file(s)"
+                             if paths else "No Switch files in the list - scan a folder with "
+                             ".nsp/.xci/.nsz/.xcz"), style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w")
+        ttk.Label(frm, text=f"Keys: {keys}" if keys else "Keys: not found - pick prod.keys in "
+                  "Switch NSZ settings", style="Muted.TLabel").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        sort_var = tk.BooleanVar(value=bool(opts["sort"]))
+        mode_var = tk.StringVar(value=opts["mode"] if opts["mode"] in ("move", "copy") else "move")
+        dest_var = tk.StringVar(value=opts["dest"])
+        box = ttk.LabelFrame(frm, text="Sort after checking", padding=10)
+        box.grid(row=3, column=0, columnspan=3, sticky="ew")
+        box.columnconfigure(1, weight=1)
+        ttk.Checkbutton(box, text=f"Put originals in \"{NCA_SORT_DIRS[NCA_ORIGINAL]}\" and the "
+                        f"rest in \"{NCA_SORT_DIRS[NCA_MODIFIED]}\"", variable=sort_var).grid(
+            row=0, column=0, columnspan=3, sticky="w")
+        mrow = ttk.Frame(box)
+        mrow.grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Radiobutton(mrow, text="Move", value="move", variable=mode_var).pack(side="left")
+        ttk.Radiobutton(mrow, text="Copy", value="copy", variable=mode_var).pack(
+            side="left", padx=(12, 0))
+        ttk.Label(box, text="Into").grid(row=2, column=0, sticky="w", pady=(6, 0), padx=(0, 10))
+        ttk.Entry(box, textvariable=dest_var, width=46).grid(row=2, column=1, sticky="ew",
+                                                             pady=(6, 0))
+
+        def pick():
+            d = filedialog.askdirectory(parent=dlg, initialdir=dest_var.get() or str(Path.home()))
+            if d:
+                dest_var.set(d)
+        ttk.Button(box, text="Browse...", command=pick).grid(row=2, column=2, padx=(8, 0),
+                                                            pady=(6, 0))
+        ttk.Label(box, text="Empty = next to each file. Files that couldn't be fully checked "
+                  "stay where they are. Undo puts moved files back.",
+                  style="Muted.TLabel", wraplength=520, justify="left").grid(
+            row=3, column=1, columnspan=2, sticky="w")
+
+        def go(start):
+            self.cfg["nca_check"] = {"sort": sort_var.get(), "mode": mode_var.get(),
+                                     "dest": dest_var.get().strip()}
+            self._save_config()
+            dlg.destroy()
+            if start:
+                self.run_nca_check(paths, keys, self.cfg["nca_check"])
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=3, sticky="e", pady=(14, 0))
+        ttk.Button(btns, text="Close", command=lambda: go(False)).pack(side="right")
+        ttk.Button(btns, text="Check", style="Accent.TButton", command=lambda: go(True),
+                   state="normal" if paths else "disabled").pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: go(False))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: go(False))
+
+    def run_nca_check(self, paths, keys, opts):
+        if self.busy or not paths:
+            return
+        if not keys:
+            messagebox.showwarning(APP_NAME, "The NCA check needs your Switch keys (prod.keys, "
+                                   "dumped from your own console with Lockpick_RCM).\nPick the "
+                                   "file in Switch NSZ settings, or put it in ~/.switch/.")
+            return
+        self._nca_run = dict(opts)
+        self._set_busy(True, f"Checking NCAs in {len(paths):,} file(s)...")
+        threading.Thread(target=nca_check_worker, args=(paths, str(keys), self.q, self.cancel),
+                         daemon=True).start()
+
+    def _nca_done(self, results, stopped):
+        counts = Counter(r.verdict for r in results)
+        summary = (("Stopped. " if stopped else "") + f"Checked {len(results):,} file(s): "
+                   + ", ".join(f"{counts[v]:,} {v.lower()}" for v in
+                               (NCA_ORIGINAL, NCA_MODIFIED, NCA_CORRUPTED, NCA_UNCHECKED)
+                               if counts[v]) + ".")
+        self._set_busy(False, summary)
+        if results:
+            order = {NCA_MODIFIED: 0, NCA_CORRUPTED: 1, NCA_UNCHECKED: 2, NCA_ORIGINAL: 3}
+            self._show_text("NCA integrity", summary + "\n\nOriginal = every NCA signature and "
+                            "hash checks out against Nintendo's data.\nIt can't prove the "
+                            "ticket, certificate or non-NCA files are untouched.\n\n" +
+                            "\n\n".join(r.report() for r in sorted(
+                                results, key=lambda r: (order.get(r.verdict, 9),
+                                                        r.path.name.lower()))),
+                            wrap="word")
+        opts = getattr(self, "_nca_run", {}) or {}
+        if stopped or not opts.get("sort"):
+            return
+        plan = nca_sort_plan(results, opts.get("dest") or None)
+        if not plan:
+            messagebox.showinfo(APP_NAME, summary + "\n\nNothing to sort.")
+            return
+        verb = "Moving" if opts.get("mode") == "move" else "Copying"
+        self._set_busy(True, f"{verb} {len(plan):,} checked file(s)...")
+        threading.Thread(target=nca_sort_worker,
+                         args=(plan, opts.get("mode", "move"), self.q, self.cancel),
+                         daemon=True).start()
+
     def install_nsz(self):
         if self.busy:
             return
@@ -5505,11 +6108,11 @@ class App(tk.Tk):
         if action in ("compress", "decompress") and ok and self.src_var.get().strip():
             self.scan()  # show the new files
 
-    def _show_text(self, title, text):
+    def _show_text(self, title, text, wrap="none"):
         win = tk.Toplevel(self)
         win.title(title)
         win.geometry("760x520")
-        box = tk.Text(win, wrap="none", font=("Courier", 10))
+        box = tk.Text(win, wrap=wrap, font=("Courier", 10))
         sb = ttk.Scrollbar(win, orient="vertical", command=box.yview)
         box.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
@@ -5613,6 +6216,13 @@ class App(tk.Tk):
                 self._show_text("Games without a cover", missing_report(missing))
         elif kind == "nsz_done":
             self._nsz_done(*msg[1:])
+        elif kind == "nca_progress":
+            _, i, total, name, pct = msg
+            self.progress.config(mode="determinate", maximum=max(total, 1) * 100,
+                                 value=(i - 1) * 100 + (pct or 0))
+            self.status_var.set(f"Checking NCAs {i:,}/{total:,}: {name} - {pct:.0f}%")
+        elif kind == "nca_done":
+            self._nca_done(*msg[1:])
         elif kind == "nsz_installed":
             _, ok, out = msg
             self._set_busy(False, "nsz installed." if ok else "Installing nsz failed.")

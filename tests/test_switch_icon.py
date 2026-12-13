@@ -112,7 +112,7 @@ def nca(ctype, gen=5, rights=b"\0" * 16, key=None, files=None, ka_index=0):
     hdr[0x300:0x340] = ecb_enc(kak(mk, src), R(32) + key + R(16))
     fsh = bytearray(0x200)
     fsh[0:2] = b"\x02\x00"
-    fsh[3], fsh[4] = 0, 3
+    fsh[2], fsh[3], fsh[4] = 0, 3, 3
     fsh[0x8:0xC] = b"IVFC"
     struct.pack_into("<Q", fsh, 0x18 + 5 * 0x18, ivfc_data_off)
     secure = R(8)
