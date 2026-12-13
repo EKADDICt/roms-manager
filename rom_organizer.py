@@ -3565,6 +3565,77 @@ THEMES = {
         "fonts": ["Trebuchet MS", "Segoe UI", "DejaVu Sans", "Helvetica"],
         "title_fonts": ["Arial Black", "Trebuchet MS", "Segoe UI Semibold", "DejaVu Sans"],
     },
+    "64-Bit Dark": {
+        "about": "Inspired by late-90s 64-bit consoles: a charcoal shell, a bright green "
+                 "start-button accent and a red, yellow, green and blue stripe.",
+        "bg": "#1b1c1f", "panel": "#26282c", "text": "#ececee", "muted": "#9a9ca3",
+        "border": "#3b3d43", "accent": "#1b7d44", "accent_dk": "#156636", "accent_fg": "#ffffff",
+        "accent_off": "#2e4a3a", "button": "#383a40", "button_hi": "#464951",
+        "button_off": "#2c2e33", "text_off": "#61646c", "field": "#1f2023",
+        "select": "#2f5a43", "select_fg": "#ffffff", "heading": "#303237", "heading_hi": "#3b3d43",
+        "tab": "#2c2e33", "tab_off": "#202125", "odd": "#2a2c31", "cover_bg": "#1f2023",
+        "trough": "#303237", "warn": "#f2c230", "bad": "#f0605a", "good": "#4cc38a",
+        "stripe": ["#e0403a", "#f2c230", "#2fa35a", "#3a6fd8"],
+        "fonts": ["Segoe UI", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Segoe UI Black", "Arial Black", "Segoe UI Semibold", "DejaVu Sans"],
+    },
+    "Handheld Green": {
+        "about": "Inspired by the first pocket handhelds: olive-green screen shades on a "
+                 "warm grey case, with a deep magenta button accent.",
+        "bg": "#c7c9bd", "panel": "#c9d79a", "text": "#16301a", "muted": "#3f5a2c",
+        "border": "#9fae6e", "accent": "#8a2452", "accent_dk": "#701c42", "accent_fg": "#ffffff",
+        "accent_off": "#c9a3b4", "button": "#b4c47c", "button_hi": "#a5b66c",
+        "button_off": "#d1dbae", "text_off": "#7d8a5a", "field": "#d6e2ab",
+        "select": "#3e6b2e", "select_fg": "#f2f7dc", "heading": "#b8c784", "heading_hi": "#aabb74",
+        "tab": "#b0b2a5", "tab_off": "#d3d5ca", "odd": "#c1d08e", "cover_bg": "#bfce88",
+        "trough": "#b4c47c", "warn": "#7a4a00", "bad": "#9c1b1b", "good": "#1d5c22",
+        # the four screen shades, darkest to lightest
+        "stripe": ["#16301a", "#3e6b2e", "#7d9a3a", "#a9bd5a"],
+        "fonts": ["Lucida Console", "Consolas", "DejaVu Sans Mono", "Courier New"],
+        "title_fonts": ["Lucida Console", "Consolas", "DejaVu Sans Mono", "Courier New"],
+    },
+    "Black 16-Bit": {
+        "about": "Inspired by the glossy black 16-bit consoles of the early 90s: black "
+                 "and graphite panels with a hot red accent.",
+        "bg": "#0e0e10", "panel": "#1a1a1d", "text": "#f1f1f3", "muted": "#9c9ca6",
+        "border": "#333338", "accent": "#d3262e", "accent_dk": "#ad1d24", "accent_fg": "#ffffff",
+        "accent_off": "#4e2326", "button": "#2c2c31", "button_hi": "#3a3a40",
+        "button_off": "#202024", "text_off": "#5b5b63", "field": "#121214",
+        "select": "#5a1f24", "select_fg": "#ffffff", "heading": "#242428", "heading_hi": "#303035",
+        "tab": "#202024", "tab_off": "#141416", "odd": "#1f1f23", "cover_bg": "#121214",
+        "trough": "#26262b", "warn": "#f4b740", "bad": "#ff6b6b", "good": "#45c486",
+        "stripe": ["#d3262e", "#6b6b74", "#d3262e", "#6b6b74"],
+        "fonts": ["Arial", "Segoe UI", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Arial Black", "Segoe UI Black", "DejaVu Sans"],
+    },
+    "Indigo Cube": {
+        "about": "Inspired by the compact indigo cube console of the early 2000s: deep "
+                 "indigo panels, a soft violet accent and a silver stripe.",
+        "bg": "#1c1838", "panel": "#28224d", "text": "#eceaf8", "muted": "#a7a2cc",
+        "border": "#3d3670", "accent": "#6a57d6", "accent_dk": "#5644bd", "accent_fg": "#ffffff",
+        "accent_off": "#433b78", "button": "#3a3369", "button_hi": "#4a4282",
+        "button_off": "#2e2858", "text_off": "#6a649a", "field": "#211c42",
+        "select": "#4e43a0", "select_fg": "#ffffff", "heading": "#312a5c", "heading_hi": "#3d3670",
+        "tab": "#2e2858", "tab_off": "#221d44", "odd": "#2d2754", "cover_bg": "#211c42",
+        "trough": "#312a5c", "warn": "#f6c453", "bad": "#ff7a85", "good": "#5fd39a",
+        "stripe": ["#7a68e0", "#c4c6d4", "#5a4cc0", "#c4c6d4"],
+        "fonts": ["Segoe UI", "Verdana", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Segoe UI Semibold", "Verdana", "DejaVu Sans"],
+    },
+    "Arcade Neon": {
+        "about": "Inspired by arcade cabinets: a near-black cabinet with neon magenta "
+                 "and cyan marquee lights.",
+        "bg": "#0a0a14", "panel": "#14142a", "text": "#f2f0ff", "muted": "#a19fc8",
+        "border": "#2c2a55", "accent": "#c21b8c", "accent_dk": "#a01574", "accent_fg": "#ffffff",
+        "accent_off": "#4a1d44", "button": "#26244a", "button_hi": "#34315f",
+        "button_off": "#1b1a36", "text_off": "#58568a", "field": "#0f0f20",
+        "select": "#0d5d70", "select_fg": "#ffffff", "heading": "#1e1d3c", "heading_hi": "#2c2a55",
+        "tab": "#1b1a36", "tab_off": "#101022", "odd": "#1a1934", "cover_bg": "#0f0f20",
+        "trough": "#1e1d3c", "warn": "#ffd23f", "bad": "#ff5c7a", "good": "#3ff0b0",
+        "stripe": ["#ff2fb3", "#2fe6ff", "#ffd23f", "#2fe6ff", "#ff2fb3"],
+        "fonts": ["Verdana", "Segoe UI", "DejaVu Sans", "Helvetica"],
+        "title_fonts": ["Impact", "Arial Black", "DejaVu Sans"],
+    },
 }
 
 
