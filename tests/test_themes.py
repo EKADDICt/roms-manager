@@ -32,10 +32,13 @@ def contrast(a, b):
 
 
 base = set(ro.THEMES[ro.THEME_DEFAULT])
-ck("Classic is the default and keeps the original colours",
-   (ro.THEME_DEFAULT, ro.BG, ro.PANEL, ro.ACCENT, ro.TEXT) ==
-   ("Classic", "#f3f4f9", "#ffffff", "#4f6bed", "#1f2430"))
-ck("PS1 Modern is the first new theme", list(ro.THEMES)[:2] == ["Classic", "PS1 Modern"])
+ck("Arcade Neon is the only theme and the default",
+   (list(ro.THEMES), ro.THEME_DEFAULT) == (["Arcade Neon"], "Arcade Neon"))
+ck("window colours start as Arcade Neon",
+   (ro.BG, ro.PANEL, ro.ACCENT, ro.TEXT) == ("#0a0a14", "#14142a", "#c21b8c", "#f2f0ff"))
+ck("no theme picker left", not hasattr(ro.App, "open_theme_picker")
+   and not hasattr(ro, "draw_theme_preview"))
+ck("Settings menu exists", hasattr(ro.App, "_build_settings_menu"))
 for name, raw in ro.THEMES.items():
     t = ro.theme_colors(name)
     ck(f"{name}: no unknown keys", set(raw) <= base, set(raw) - base)
@@ -52,7 +55,7 @@ for name, raw in ro.THEMES.items():
         ck(f"{name}: {fg} on panel visible (>= 3:1)", contrast(t[fg], t["panel"]) >= 3,
            round(contrast(t[fg], t["panel"]), 2))
     ck(f"{name}: has a description", bool(t["about"]))
-ck("unknown theme -> Classic colours", ro.theme_colors("Nope") == ro.theme_colors("Classic"))
+ck("unknown theme -> default colours", ro.theme_colors("Nope") == ro.theme_colors("Arcade Neon"))
 ck("pick_font: first installed, any case",
    ro.pick_font(["Bahnschrift", "DejaVu Sans"], ["dejavu sans", "Arial"]) == "dejavu sans")
 ck("pick_font: none installed -> default",

@@ -4,8 +4,7 @@ A desktop app that sorts a ROM collection for the device you play it on. It work
 console each file is for, sorts the files into the folders your flash cart or FPGA console
 expects, and can undo what it did. It also handles Nintendo Switch NSP / NSZ / XCI / XCZ
 compression, PlayStation `.pkg` files and game covers. The list is split into one tab per
-maker (Nintendo, Sony, Sega, Analogue...), and the window can be themed (Classic, PS1 Modern,
-Midnight and six console-inspired looks).
+maker (Nintendo, Sony, Sega, Analogue...), with an arcade-style dark look (Arcade Neon).
 
 It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build is
 produced by GitHub Actions.
@@ -105,16 +104,11 @@ shows its game count; tabs with no games are greyed out. The sidebar, search, fi
 and the Switch buttons work inside the current tab, and the app reopens on the tab you used last.
 **Organize and Export CSV use the current tab only.** Use **All** to organize everything at once.
 
-**Themes.** **Theme...** at the top right opens a scrolling list of themes with a live preview.
-A click applies the theme right away, and the app remembers it. The themes are **Classic** (the
-original light look), **PS1 Modern** (a modern take on the grey 32-bit console era: charcoal
-panels with green, red, blue and pink accents), **Midnight** (dark, violet accent) and these
-console-inspired themes with original colours (no logos): **16-Bit Retro** (light two-tone grey,
-purple buttons, red/yellow/green/blue accents), **64-Bit Dark** (charcoal, green accent),
-**Handheld Green** (olive pocket-screen shades, monospace font), **Black 16-Bit** (black and
-graphite, red accent), **Indigo Cube** (deep indigo, violet accent) and **Arcade Neon** (near
-black with magenta and cyan). To add a theme, add one entry to `THEMES` in `rom_organizer.py`. Any colour you leave out comes from
-Classic, and `tests/test_themes.py` checks that text stays readable.
+**Look and Settings.** The app uses one theme, **Arcade Neon**: a near-black cabinet with
+neon magenta and cyan, inspired by arcade machines (original colours, no logos). **Settings** at
+the top right holds: Look up covers online, Open covers folder, Switch NSZ settings... and About.
+Colours live in `THEMES` in `rom_organizer.py`, and `tests/test_themes.py` checks that text stays
+readable.
 
 **Filters.** The **Show: Region / Type** menus above the list hide or show games right away.
 - **Region:** USA, Europe, Japan, World, Asia, Korea, Brazil, Other, Unknown. A
@@ -183,7 +177,7 @@ Select a game and its cover appears in the **Cover** panel. The app looks for on
    - Switch NSP / NSZ / XCI / XCZ: the game's own icon and title, read from its Control NCA with
      your `prod.keys`. nsz never compresses that small part, so `.nsz` / `.xcz` need no
      decompression. eShop dumps need their `.tik`.
-4. **Online, only if you tick Look up covers online** (off by default): box art from
+4. **Online, only if you turn on Settings > Look up covers online** (off by default): box art from
    [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails), the free
    community set that RetroArch uses.
    - Matching is by name. Tags, accents, "The", punctuation and scene-style names are ignored,
@@ -192,11 +186,13 @@ Select a game and its cover appears in the **Cover** panel. The app looks for on
      can't be reached.
    - Each request times out after 8 s. With no internet the panel says "offline".
 
-Cover tools:
+Cover tools: **Find cover** under the picture, and the rest in the **More** menu beside it
+(also in the list's right-click menu).
 - **Find cover** looks again for one game.
 - **Search cover...** lists the closest libretro names to pick from, or tries a name you type.
-- **Remove** forgets a cover.
-- **Covers for list** fetches covers for all listed games, then shows the games still missing
+- **Set from file...** uses an image of your own.
+- **Remove cover** forgets a cover.
+- **Covers for the whole list** fetches covers for all listed games, then shows the games still missing
   one, grouped by system.
 - The panel always says why a game has no cover.
 
