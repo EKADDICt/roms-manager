@@ -82,6 +82,7 @@ from a PlayStation content ID.
 | SummerCart64 | stock SD card layout (`N64`, `NES`, `snes_rom`, `GBC`, `smsPlus64` ...), optional one folder per game with a `saves` folder; N64 byte-order / size checks |
 | SD2SNES / FXPAK Pro | one SNES folder in the card root; saves and MSU-1 files next to a ROM move with it |
 | Mega Sg / Nt mini Noir v2 / Super Nt - jailbreak | the system folders already on your card; big folders are split to stay under the firmware's file limit |
+| Nintendo Switch - Atmosphere | NSP / NSZ / XCI / XCZ in `/Games` (or a games folder already on the card, such as `/NSP`), ready for DBI, Tinfoil or Goldleaf to install; `/atmosphere`, `/bootloader`, `/switch`, `/emuMMC` and `/Nintendo` are never scanned or touched; warns about files over 4 GB on a FAT32 card |
 | Generic folders | `Manufacturer / System / ...` anywhere, for a master archive |
 
 Other options:
@@ -339,7 +340,7 @@ python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
 python tests/test_<name>.py
 ```
 Each test file prints `FAILURES: 0` when everything passes. Tk is stubbed, so the tests run
-without a display. They cover SC64, Duo / SD2SNES, subfolders, archive extraction,
+without a display. They cover SC64, Duo / SD2SNES, the Switch Atmosphere card, subfolders, archive extraction,
 manufacturer grouping, Stop, nsz, NxFileViewer, the frozen .exe, PlayStation packages, covers,
 Switch icons, the NCA integrity check, filters and PS5Upload (against a stand-in engine), all on synthetic files. CI runs every test file on Windows, builds the
 app and runs `tests/smoke_exe.py` on the result.
@@ -363,6 +364,8 @@ app and runs `tests/smoke_exe.py` on the result.
   - The SC64 folder names `N64`, `NES`, `ChannelF` and `64DD` are this app's choice; `GBC`,
     `snes_rom` and `smsPlus64` are the stock names.
   - The stock SD2SNES save location is unverified, so only saves next to the ROM are moved.
+  - Atmosphere has no standard games folder; `/Games` is this app's choice. The card's file
+    system (for the FAT32 4 GB warning) is read on Windows and Linux only.
 - **Other.**
   - PC Engine CD detection reads the first 4 files a `.cue` lists.
   - `.rar` extraction is untested.

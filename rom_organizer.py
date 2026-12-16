@@ -234,9 +234,10 @@ PROFILE_SD2SNES = "SD2SNES / FXPAK Pro (SD card)"
 PROFILE_MEGASG = "Mega Sg - jailbreak (SD card)"
 PROFILE_NTMINI = "Nt mini Noir v2 - jailbreak (SD card)"
 PROFILE_SUPERNT = "Super Nt - jailbreak (SD card)"
+PROFILE_SWITCH = "Nintendo Switch - Atmosphere (SD card)"
 PROFILE_GENERIC = "Generic folders"
 PROFILES = [PROFILE_POCKET, PROFILE_DUO, PROFILE_SC64, PROFILE_SD2SNES, PROFILE_MEGASG,
-            PROFILE_NTMINI, PROFILE_SUPERNT, PROFILE_GENERIC]
+            PROFILE_NTMINI, PROFILE_SUPERNT, PROFILE_SWITCH, PROFILE_GENERIC]
 DEVICE_NOTES = {
     PROFILE_POCKET: "Choose the SD card root as the library. ROMs go to Assets/<platform>/common, "
                     "where each openFPGA core looks for them.",
@@ -251,6 +252,8 @@ DEVICE_NOTES = {
     PROFILE_NTMINI: "Noir v2 jailbreak + FAT32 card. NES/FDS, GB/GBC, Genesis, SMS, Game Gear, "
                     "Coleco, Atari 2600/7800, Intellivision... Folders are matched to your card.",
     PROFILE_SUPERNT: "Jailbreak firmware + FAT32 card. Only SNES ROMs are used; they go in /SNES.",
+    PROFILE_SWITCH: "Atmosphere card. NSP/NSZ/XCI/XCZ go in /Games, ready to install with DBI or "
+                    "Tinfoil. /atmosphere, /switch and /Nintendo are left alone.",
     PROFILE_GENERIC: "Sort into System folders anywhere - handy for a master archive.",
 }
 
@@ -334,6 +337,13 @@ JB_LAYOUTS = {
         "Watara Supervision": (["supervision", "watarasupervision", "sv"], "SUPERVISION"),
         "Megaduck": (["megaduck", "duck"], "MEGADUCK"),
     }},
+    # Nintendo Switch running Atmosphere: installable game files sit in a plain folder in the
+    # card root that the installer (DBI, Tinfoil, Goldleaf, Awoo) browses. Never /switch -
+    # that is the homebrew (.nro) folder - and never the console's own /Nintendo folder.
+    PROFILE_SWITCH: {"limit": None, "folders": {
+        "Nintendo Switch": (["games", "nsp", "nsps", "xci", "nsz", "switchgames", "install",
+                             "installs"], "Games"),
+    }},
 }
 ANALOGUE_SYSTEMS = (set(POCKET_PLATFORMS) | {"TurboGrafx-16", "TurboGrafx-CD"}
                     | {sys_ for prof in (PROFILE_MEGASG, PROFILE_NTMINI, PROFILE_SUPERNT)
@@ -385,6 +395,14 @@ NTMINI_BIOS = {
     "Atari 7800": ["7800bios.bin"], "ColecoVision": ["colbios.bin"],
     "Intellivision": ["grom.bin", "intvexec1.bin"], "Famicom Disk System": ["fds.bin"],
 }
+# Folders in the root of a Switch (Atmosphere) SD card that hold the CFW, homebrew and the
+# console's own encrypted data - never scanned for games, never written to.
+SWITCH_SKIP_DIRS = {"atmosphere", "bootloader", "switch", "emummc", "nintendo", "config",
+                    "sxos", "tinfoil", "themes", "payloads", "warmboot_mariko"}
+SWITCH_INSTALLERS = {"dbi.nro": "DBI", "tinfoil.nro": "Tinfoil", "goldleaf.nro": "Goldleaf",
+                     "awoo-installer.nro": "Awoo Installer"}
+SWITCH_ROOT_SKIP_EXT = {".bin", ".dat", ".ini", ".nro", ".bmp", ".txt", ".json"}
+FAT32_MAX = 4 * 1024 ** 3 - 1  # largest file a FAT32 card can hold
 JB_SKIP_DIRS = {"bios", "font", "fonts", "saves", "copysnes", "copynes", "system", "menu",
                 "sd2snes"}
 # Emulator file (in /menu/emulators) the N64FlashcartMenu needs for each system
@@ -1214,6 +1232,12 @@ def scan_folder(root: Path, recursive: bool, progress=lambda n: None, deep: bool
                          or (root / "sc64menu.n64").exists())):
                 # root of a jailbreak / SC64 SD card: leave BIOS, saves, fonts, /menu alone
                 dirnames[:] = [d for d in dirnames if d.lower() not in JB_SKIP_DIRS]
+            if Path(dirpath) == root and any(d.lower() == "atmosphere" for d in dirnames):
+                # root of a Switch Atmosphere card: skip CFW, homebrew and /Nintendo, and the
+                # payloads / boot files (payload.bin, hekate_ctcaer_*.bin, boot.dat...) beside them
+                dirnames[:] = [d for d in dirnames if d.lower() not in SWITCH_SKIP_DIRS]
+                filenames = [fn for fn in filenames
+                             if Path(fn).suffix.lower() not in SWITCH_ROOT_SKIP_EXT]
             if card_mode or duo_mode:
                 rel = Path(dirpath).relative_to(root).parts
                 if len(rel) == 0:
@@ -1314,12 +1338,73 @@ def find_duplicates(roms: list, progress=lambda d, t: None, cancel=None) -> bool
     return True
 
 
+def volume_fs(path) -> str:
+    """File system of the drive holding path, lower-case ('fat32', 'exfat', 'ntfs'...), or ''."""
+    try:
+        path = os.path.abspath(str(path))
+        if os.name == "nt":
+            import ctypes
+            drive = os.path.splitdrive(path)[0] + "\\"
+            buf = ctypes.create_unicode_buffer(64)
+            if ctypes.windll.kernel32.GetVolumeInformationW(
+                    ctypes.c_wchar_p(drive), None, 0, None, None, None, buf, len(buf)):
+                return buf.value.lower()
+            return ""
+        best, fs = "", ""
+        with open("/proc/mounts", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt = parts[1].replace("\\040", " ")
+                if (path == mnt or path.startswith(mnt.rstrip("/") + "/")) and len(mnt) > len(best):
+                    best, fs = mnt, parts[2].lower()
+        return {"vfat": "fat32", "msdos": "fat32"}.get(fs, fs)
+    except Exception:
+        return ""
+
+
+def _sub_ci(root: Path, dirs, name):
+    """Child folder of root matching name case-insensitively (FAT cards keep any case)."""
+    d = next((x for x in dirs if x.lower() == name), None)
+    return root / d if d else None
+
+
+def switch_card_info(root: Path, dirs, root_files) -> dict:
+    """What a Switch SD card holds: Atmosphere, hekate, homebrew installers, emuMMC."""
+    atmo = _sub_ci(root, dirs, "atmosphere")
+    boot = _sub_ci(root, dirs, "bootloader")
+    hb = _sub_ci(root, dirs, "switch")
+    hb_files = set()
+    if hb:
+        try:
+            for x in hb.iterdir():
+                if x.is_file():
+                    hb_files.add(x.name.lower())
+                elif x.is_dir():  # most homebrew lives in /switch/<App>/<App>.nro
+                    hb_files.update(n for n in _ls_files(x) if n.endswith(".nro"))
+        except OSError:
+            pass
+    lower_root = {f.lower() for f in root_files}
+    return {
+        "atmosphere": bool(atmo),
+        "package3": bool(atmo) and any(n in ("package3", "fusee-secondary.bin")
+                                       for n in _ls_files(atmo)),
+        "hekate": bool(boot) and "hekate_ipl.ini" in _ls_files(boot),
+        "payload": "payload.bin" in lower_root or any(
+            f.startswith("hekate_ctcaer") and f.endswith(".bin") for f in lower_root),
+        "emummc": bool(_sub_ci(root, dirs, "emummc")),
+        "homebrew": sum(1 for n in hb_files if n.endswith(".nro")),
+        "installers": sorted(v for k, v in SWITCH_INSTALLERS.items() if k in hb_files),
+    }
+
+
 def read_card(root):
     """Inspect a Pocket SD card: installed cores, their platform ids and extensions."""
     info = {"is_card": False, "platforms": set(), "exts": {}, "cores": [],
             "dirs": [], "exists": False, "root_files": [], "has_menu": False,
             "emulators": [], "emulators_ini": False, "ipl": [],
-            "sd2snes": None, "duo_ready": False, "duo_bios": []}
+            "sd2snes": None, "duo_ready": False, "duo_bios": [], "switch": None, "fs": ""}
     if not root or not Path(root).is_dir():
         return info
     root = Path(root)
@@ -1349,6 +1434,9 @@ def read_card(root):
     sd = next((root / d for d in info["dirs"] if d.lower() == "sd2snes"), None)
     if sd:  # SD2SNES / FXPAK Pro firmware folder
         info["sd2snes"] = _ls_files(sd)
+    if any(d.lower() == "atmosphere" for d in info["dirs"]):  # Switch running Atmosphere
+        info["switch"] = switch_card_info(root, info["dirs"], info["root_files"])
+    info["fs"] = volume_fs(root)
     common = root / "Assets" / "pce" / "common"
     if common.is_dir():  # Analogue Duo
         info["duo_ready"] = True
@@ -1664,6 +1752,9 @@ class Planner:
             return self._sc64_warning(rom, ext)
         if ext in ARCHIVE_EXT:
             return "Unzip first - device can't read archives"
+        if self.profile == PROFILE_SWITCH and rom.size > FAT32_MAX \
+                and self.card.get("fs") == "fat32":
+            return "Over 4 GB - a FAT32 card can't hold it (use exFAT or compress to NSZ)"
         pid = self.platform_id(rom.system)
         if self.profile == PROFILE_POCKET:
             if self.card["is_card"]:
@@ -5447,6 +5538,46 @@ class App(tk.Tk):
         lines.append("\nThe card must be formatted FAT32.")
         messagebox.showinfo("SD card check", "\n".join(lines))
 
+    def _check_switch_card(self, dest, planner):
+        card = planner.card
+        sw = card.get("switch")
+        lines = []
+        if not sw:
+            lines.append("No /atmosphere folder - this doesn't look like an Atmosphere SD card yet. "
+                         "Copy Atmosphere (and hekate) to the card root first.")
+        else:
+            lines.append("Atmosphere: /atmosphere found"
+                         + ("" if sw["package3"] else " - but package3 is missing (incomplete copy?)")
+                         + ".")
+            lines.append("hekate: " + ("bootloader/hekate_ipl.ini found" if sw["hekate"]
+                                       else "no bootloader/hekate_ipl.ini (fine if you boot fusee)"))
+            if sw["emummc"]:
+                lines.append("emuMMC: /emuMMC found.")
+            lines.append(f"Homebrew in /switch: {sw['homebrew']:,} app(s)")
+            lines.append("Installer: " + (", ".join(sw["installers"]) if sw["installers"]
+                                          else "none found - add DBI, Tinfoil or Goldleaf to /switch "
+                                               "to install the games"))
+        used = [r for r in self.roms if r.system == "Nintendo Switch"]
+        if used:
+            pid = planner.platform_id("Nintendo Switch")
+            state = "found" if pid in card["dirs"] else "will be created"
+            lines.append(f"\n{len(used):,} Switch game file(s) -> /{pid} ({state})")
+            big = [r for r in used if r.size > FAT32_MAX]
+            if big:
+                fs = card.get("fs")
+                lines.append(f"{len(big):,} file(s) are over 4 GB"
+                             + (" and the card is FAT32 - they won't fit. Use exFAT, or compress "
+                                "them to NSZ first." if fs == "fat32" else
+                                " - fine on exFAT, too big for FAT32."))
+        skipped = Counter(r.system for r in self.roms
+                          if r.system != "Unknown" and not planner.platform_id(r.system))
+        if skipped:
+            lines.append("\nNot Switch games (will be skipped): "
+                         + ", ".join(f"{k} ({v})" for k, v in sorted(skipped.items())[:6]))
+        lines.append("\n/atmosphere, /bootloader, /switch, /emuMMC and /Nintendo are never touched. "
+                     "The games still need installing on the console with your installer.")
+        messagebox.showinfo("SD card check", "\n".join(lines))
+
     def _check_jailbreak_card(self, prof, dest, planner):
         if prof == PROFILE_DUO:
             self._check_duo_card(dest, planner)
@@ -5456,6 +5587,9 @@ class App(tk.Tk):
             return
         if prof == PROFILE_SC64:
             self._check_sc64_card(dest, planner)
+            return
+        if prof == PROFILE_SWITCH:
+            self._check_switch_card(dest, planner)
             return
         card = planner.card
         lines = []
@@ -5975,7 +6109,10 @@ class App(tk.Tk):
                     "Assets/pce/common will be created.")
         if prof == PROFILE_SD2SNES and mode == "move" and (dest == source_root or dest in source_root.parents):
             msg += "\n\nSaves, MSU-1 files and cheats next to the ROMs will be moved along with them."
-        if prof in JB_LAYOUTS and prof not in (PROFILE_SC64, PROFILE_SD2SNES):
+        if prof == PROFILE_SWITCH and not planner.card.get("switch"):
+            msg += ("\n\nNote: no /atmosphere folder there - is that the root of the Switch's "
+                    "SD card?")
+        if prof in JB_LAYOUTS and prof not in (PROFILE_SC64, PROFILE_SD2SNES, PROFILE_SWITCH):
             if planner.card.get("exists"):
                 missing = sorted({rel.parts[0] for _r, rel, *_ in plan
                                   if rel.parts[0] not in planner.card["dirs"]
