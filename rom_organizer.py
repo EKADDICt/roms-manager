@@ -2228,6 +2228,17 @@ def find_keys(custom: str = ""):
     return None
 
 
+def keys_folder(custom: str = "") -> Path:
+    """Folder that holds (or should hold) the user's Switch keys: the folder picked in
+    Switch NSZ settings, else the folder of keys found where nsz looks, else ~/.switch
+    (nsz's first search folder)."""
+    if custom:
+        p = Path(custom).expanduser()
+        return p if p.is_dir() or not p.suffix else p.parent
+    found = find_keys()
+    return found.parent if found else nsz_key_dirs()[0]
+
+
 def nsz_output(path: Path, action: str, out_dir=None):
     """File that compress / decompress will write for `path`, or None."""
     ext = path.suffix.lower()
@@ -4906,6 +4917,7 @@ class App(tk.Tk):
         m.add_checkbutton(label="Look up covers online (libretro-thumbnails)",
                           variable=self.covers_online_var)
         m.add_command(label="Open covers folder", command=self.open_covers_folder)
+        m.add_command(label="Open keys folder", command=self.open_keys_folder)
         m.add_separator()
         m.add_command(label="Switch NSZ settings...", command=self.open_switch_tools)
         m.add_command(label="Switch NCA integrity check...", command=self.open_nca_check)
@@ -4921,6 +4933,16 @@ class App(tk.Tk):
         except OSError:
             pass
         self._open_folder(self.covers.root)
+
+    def open_keys_folder(self):
+        """Folder where the app (and nsz) look for prod.keys / title.keys; made if missing."""
+        folder = keys_folder(self._nsz_opts().get("keys", ""))
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't create the keys folder:\n{folder}\n\n{e}")
+            return
+        self._open_folder(folder)
 
     def show_about(self):
         messagebox.showinfo(APP_NAME, f"{APP_NAME} {APP_VERSION}\nOne App 4 All\n\n"

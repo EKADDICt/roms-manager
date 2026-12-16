@@ -189,5 +189,18 @@ ck("decompress ignores compression options", not {"-l", "-B", "-S", "-L", "-K"} 
 ck("level notes", "default" in ro.nsz_level_note(18) and "Max" in ro.nsz_level_note(22) and "Fast" in ro.nsz_level_note(1))
 ck("block sizes 16 KB..4 GB", ro.NSZ_BLOCK_SIZES[14] == "16 KB" and ro.NSZ_BLOCK_SIZES[20] == "1 MB" and ro.NSZ_BLOCK_SIZES[32] == "4 GB")
 
+# keys folder (Settings > Open keys folder)
+home = d/"khome"; home.mkdir(); old = os.environ.get("HOME"); oldx = os.environ.pop("XDG_CONFIG_HOME", None)
+os.environ["HOME"] = str(home)
+ck("keys folder default = ~/.switch", ro.keys_folder() == home/".switch", ro.keys_folder())
+(home/".config"/"nsz").mkdir(parents=True); (home/".config"/"nsz"/"prod.keys").write_text("x")
+ck("keys folder = where keys were found", ro.keys_folder() == home/".config"/"nsz", ro.keys_folder())
+ck("keys folder = picked folder", ro.keys_folder(str(kd)) == kd)
+ck("keys folder = picked file's folder", ro.keys_folder(str(kd/"prod.keys")) == kd)
+ck("keys folder = picked folder not made yet", ro.keys_folder(str(d/"newkeys")) == d/"newkeys")
+if old: os.environ["HOME"] = old
+if oldx: os.environ["XDG_CONFIG_HOME"] = oldx
+ck("Settings has Open keys folder", hasattr(ro.App, "open_keys_folder"))
+
 shutil.rmtree(d, ignore_errors=True)
 print("FAILURES:", f)
