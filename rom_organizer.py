@@ -50,7 +50,7 @@ What it does
   * Opens Switch files (NSP/NSZ/XCI/XCZ) in NxFileViewer to browse their
     contents (right-click > Switch: view contents). NxFileViewer is a separate
     GPL-3.0 Windows app you download yourself; it is launched, not bundled.
-  * PS5 tab: sends PS4/PS5 .pkg files to a jailbroken PS5 through PS5Upload
+  * Sony tab: sends PS4/PS5 .pkg files to a jailbroken PS5 through PS5Upload
     (github.com/phantomptr/ps5upload, GPL-3.0), via its local API on port
     19113. PS5Upload is a separate app; it is called, not bundled.
 """
@@ -79,7 +79,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "ROM Organizer"
-APP_VERSION = "0.6.0"  # keep in step with assets/version_info.txt
+APP_VERSION = "0.6.1"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
 
@@ -338,15 +338,15 @@ ANALOGUE_SYSTEMS = (set(POCKET_PLATFORMS) | {"TurboGrafx-16", "TurboGrafx-CD"}
 # One tab per maker across the top of the window. "Analogue" is a hardware maker with no
 # games of its own: its tab lists the games its devices (Pocket, Duo, Super Nt, Mega Sg,
 # Nt mini Noir) can play. Makers without a tab of their own share "Other".
-# "PS5" is a console tab next to Sony: the PS5 and PS4 games a PS5 can install, with the
-# PS5Upload tools (Send to PS5).
-TAB_ALL, TAB_ANALOGUE, TAB_OTHER, TAB_PS5 = "All", "Analogue", "Other", "PS5"
+# The Sony tab also carries the PS5Upload tools (Send to PS5, Make a package) for the PS5 and
+# PS4 games a PS5 can install. (v0.6 had them on a separate "PS5" tab.)
+TAB_ALL, TAB_ANALOGUE, TAB_OTHER = "All", "Analogue", "Other"
+TAB_PS5_TOOLS = "Sony"
 TAB_PS5_SYSTEMS = ("Sony PlayStation 5", "Sony PlayStation 4")
 MAKER_TABS = ["Nintendo", "Sony", "Sega", "Atari", "NEC", "SNK", "Commodore", "Arcade"]
-TABS = [TAB_ALL, "Nintendo", "Sony", TAB_PS5, "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
+TABS = [TAB_ALL, "Nintendo", "Sony", "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
         "Commodore", "Arcade", TAB_OTHER]
 TAB_TIPS = {TAB_ALL: "every game", TAB_ANALOGUE: "games Analogue devices can play",
-            TAB_PS5: "PS5 and PS4 games, sent to a PS5 with PS5Upload",
             TAB_OTHER: "Bandai, Coleco, Mattel, Vectrex and other makers, plus unidentified files"}
 
 
@@ -361,8 +361,6 @@ def in_tab(system: str, tab: str) -> bool:
         return True
     if tab == TAB_ANALOGUE:
         return system in ANALOGUE_SYSTEMS
-    if tab == TAB_PS5:
-        return system in TAB_PS5_SYSTEMS
     return tab_of(system) == tab
 
 
@@ -374,8 +372,6 @@ def tab_counts(systems) -> Counter:
         c[tab_of(system)] += 1
         if system in ANALOGUE_SYSTEMS:
             c[TAB_ANALOGUE] += 1
-        if system in TAB_PS5_SYSTEMS:
-            c[TAB_PS5] += 1
     return c
 
 
@@ -4327,6 +4323,8 @@ class App(tk.Tk):
         self.cancel = threading.Event()  # set by the Stop button
         self.system_filter = None
         self.tab = self.cfg.get("tab", TAB_ALL)  # maker tab the user last picked
+        if self.tab == "PS5":  # v0.6's PS5 tab is now part of Sony
+            self.tab = self.cfg["tab"] = TAB_PS5_TOOLS
         if self.tab not in TABS:
             self.tab = TAB_ALL
         self.sort_col, self.sort_rev = "name", False
@@ -4632,8 +4630,8 @@ class App(tk.Tk):
         self.nca_btn = ttk.Button(fbar, text="Check NCAs...", command=self.open_nca_check)
         self.nca_btn.pack(side="right", padx=(0, 16))
         self._switch_btns = (self.compress_btn, self.nsz_btn, self.nca_btn)
-        # PS5 tab: PS5Upload (phantomptr/ps5upload) installs the PS4 / PS5 packages on a PS5.
-        # Packed only while the PS5 tab is open (see _on_tab_change).
+        # Sony tab: PS5Upload (phantomptr/ps5upload) installs the PS4 / PS5 packages on a PS5.
+        # Packed only while the Sony tab is open (see _on_tab_change).
         self.ps5u_btn = ttk.Button(bar, text="Send to PS5...", style="Accent.TButton",
                                    command=self.open_ps5upload)
 
@@ -5555,7 +5553,7 @@ class App(tk.Tk):
             return
         for b in self._switch_btns:  # Switch tools only where Switch games can be listed
             b.state(["!disabled"] if name in (TAB_ALL, "Nintendo") else ["disabled"])
-        self._show_ps5_tools(name == TAB_PS5)
+        self._show_ps5_tools(name == TAB_PS5_TOOLS)
         if name == self.tab and getattr(self, "_tabs_ready", False):
             return
         self._tabs_ready = True
@@ -5568,7 +5566,7 @@ class App(tk.Tk):
         self.refresh()
 
     def _show_ps5_tools(self, on):
-        """The PS5 tab swaps the (unused there) Switch buttons for Send to PS5."""
+        """The Sony tab swaps the (unused there) Switch buttons for Send to PS5."""
         if on == bool(self.ps5u_btn.winfo_manager()):
             return
         if on:
@@ -5597,7 +5595,7 @@ class App(tk.Tk):
         self.side_title.config(text="Systems" if self.tab == TAB_ALL else f"{self.tab} systems")
         everything = ("All ROMs" if self.tab == TAB_ALL else f"All {self.tab}")
         self.side.insert("", "end", iid="__all__", text=f"{everything}   ({sum(counts.values()):,})")
-        flat = len(makers) == 1 and self.tab in MAKER_TABS + [TAB_PS5]  # one maker: no maker level needed
+        flat = len(makers) == 1 and self.tab in MAKER_TABS  # one maker: no maker level needed
         for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
             parent = ""
             if not flat:
@@ -6315,7 +6313,7 @@ class App(tk.Tk):
                          args=(plan, opts.get("mode", "move"), self.q, self.cancel),
                          daemon=True).start()
 
-    # ---- PS5Upload (PS5 tab) ------------------------------------------------------------
+    # ---- PS5Upload (Sony tab) ------------------------------------------------------------
     def _ps5u_opts(self) -> dict:
         o = {"engine": PS5U_ENGINE, "console": "", "app": "", "pkg_level": PS5U_PKG_LEVEL,
              "pkg_out": "", "pkg_install": True}
