@@ -17,6 +17,7 @@ produced by GitHub Actions.
 - [What it does](#what-it-does)
 - [Nintendo Switch](#nintendo-switch)
 - [PlayStation packages](#playstation-packages)
+- [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
 - [Game covers](#game-covers)
 - [Settings and files it creates](#settings-and-files-it-creates)
 - [Supported systems and files](#supported-systems-and-files)
@@ -31,7 +32,7 @@ produced by GitHub Actions.
 
 ## Download (Windows)
 1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
-   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.5 at the time of writing).
+   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6 at the time of writing).
 2. Extract the whole zip.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
@@ -198,6 +199,33 @@ nothing is decrypted.
 - **Optional renaming:** **Rename PlayStation .pkg files** names them
   `Title [CUSA01234] [Update] [v01.05].pkg`. Undo restores the old names.
 
+## Send to PS5 (PS5Upload)
+The **PS5** tab (next to Sony) lists the PS5 and PS4 games, the ones a PS5 can install. Its
+**Send to PS5...** button (also in the right-click menu and in Settings) hands the selected
+packages, or every listed one, to [PS5Upload](https://github.com/phantomptr/ps5upload) by
+phantomptr, which installs them on a jailbroken PS5.
+- **What you need:** the PS5Upload app open on this computer, and the PS5 connected in its
+  **Connection** page (helper sent, ELF loader on port 9021). Installing fake packages also
+  needs kstuff on the PS5. Allow PS5Upload through the firewall: the PS5 fetches each package
+  from this computer (port 19113).
+- **How it works:** ROM Organizer adds one item per package to PS5Upload's own queue through
+  its local API (`http://127.0.0.1:19113`, `POST /api/queue`, kind `install`, source
+  `host_file`). PS5Upload streams and installs them one at a time; follow them in PS5Upload or
+  with **Show queue**.
+- **Only PS4 / PS5 `.pkg` files** are sent. PS3, PSP and Vita packages are skipped.
+- **Open PS5Upload** starts the app (it is looked for on PATH, next to this app, and in
+  `%LOCALAPPDATA%\PS5Upload`), or offers its download page. **Check** says whether it is running
+  and fills in the PS5's address when PS5Upload has a default console.
+- **Make a package from a game folder.** The same window can have PS5Upload's Workshop turn a
+  decrypted game folder (the one with `eboot.bin` and `sce_sys`) into an installable fake
+  package (`POST /api/fpkg/build`), then optionally queue its install on the PS5.
+  **Compression** defaults to **Balanced**, PS5Upload's own default and the level its FAQ
+  recommends: almost as small as **Smallest** and several times faster to make. **Fast** is a
+  bit larger. The level only trades build time for size. **Stored** skips compression: try it
+  if a compressed package installs but won't start. The package is built by PS5Upload on this
+  computer and saved in **Save into** (or PS5Upload's own output folder).
+- The PS5 address, engine address, app path and package options are saved in the settings file.
+
 ## Game covers
 Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
 1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
@@ -236,7 +264,7 @@ the app.**
 ## Settings and files it creates
 | Path | What |
 |---|---|
-| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, online covers on/off |
+| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, PS5Upload address and path, online covers on/off |
 | `~/.rom_organizer_undo.json` | The last organize, for **Undo last** |
 | `~/.rom_organizer_covers/` | Saved covers (PNG, at most 512 px), `index.json` (where each cover came from, recent misses), `lists/` (libretro name lists, kept 30 days) |
 
@@ -270,7 +298,8 @@ that less likely, the build:
 What the app does that a scanner may notice, all on purpose:
 - it starts itself again as a hidden child process to run the bundled nsz (`--run-nsz`), and
   stops those processes with `taskkill` when you press Stop;
-- it starts 7-Zip or NxFileViewer when you ask;
+- it starts 7-Zip, NxFileViewer or PS5Upload when you ask, and talks to PS5Upload's local API
+  (127.0.0.1:19113) only from **Send to PS5...**;
 - it reads your Switch `prod.keys`;
 - it downloads covers only when you turn that on.
 
@@ -313,7 +342,7 @@ python tests/test_<name>.py
 Each test file prints `FAILURES: 0` when everything passes. Tk is stubbed, so the tests run
 without a display. They cover SC64, Duo / SD2SNES, subfolders, archive extraction,
 manufacturer grouping, Stop, nsz, NxFileViewer, the frozen .exe, PlayStation packages, covers,
-Switch icons, the NCA integrity check and filters, all on synthetic files. CI runs every test file on Windows, builds the
+Switch icons, the NCA integrity check, filters and PS5Upload (against a stand-in engine), all on synthetic files. CI runs every test file on Windows, builds the
 app and runs `tests/smoke_exe.py` on the result.
 
 ## Limitations and untested areas
@@ -325,6 +354,8 @@ app and runs `tests/smoke_exe.py` on the result.
   public; Nintendo's public modulus is taken from hactool and Atmosphere, which agree). The AES-XTS and key
   derivation are cross-checked against nsz's own code. The PS5 / FIH package rules come from
   public documentation.
+- **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
+  real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
   libretro system folders weren't confirmed with a real download: Intellivision, Game Gear, GBC,
   TurboGrafx-CD, Amiga, Pokemon Mini, Supervision. The GitHub name list is read without an
@@ -353,6 +384,9 @@ is saved). Use it with games you own.
 - [NxFileViewer](https://github.com/Myster-Tee/NxFileViewer) by Myster-Tee (GPL-3.0).
   - It is a separate program that you download yourself.
   - This app only launches it and never bundles or modifies it.
+- [PS5Upload](https://github.com/phantomptr/ps5upload) by phantomptr (GPL-3.0).
+  - It is a separate program that you download yourself.
+  - This app only launches it and calls its local API; none of its code is copied or bundled.
 - Box art: [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails),
   downloaded on demand when you turn it on, and never redistributed.
 - The Windows build also bundles [py7zr](https://github.com/miurahr/py7zr) (LGPL-2.1+),

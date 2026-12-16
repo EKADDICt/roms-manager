@@ -50,6 +50,9 @@ What it does
   * Opens Switch files (NSP/NSZ/XCI/XCZ) in NxFileViewer to browse their
     contents (right-click > Switch: view contents). NxFileViewer is a separate
     GPL-3.0 Windows app you download yourself; it is launched, not bundled.
+  * PS5 tab: sends PS4/PS5 .pkg files to a jailbroken PS5 through PS5Upload
+    (github.com/phantomptr/ps5upload, GPL-3.0), via its local API on port
+    19113. PS5Upload is a separate app; it is called, not bundled.
 """
 from __future__ import annotations
 
@@ -76,7 +79,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "ROM Organizer"
-APP_VERSION = "0.5.0"  # keep in step with assets/version_info.txt
+APP_VERSION = "0.6.0"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
 
@@ -335,11 +338,15 @@ ANALOGUE_SYSTEMS = (set(POCKET_PLATFORMS) | {"TurboGrafx-16", "TurboGrafx-CD"}
 # One tab per maker across the top of the window. "Analogue" is a hardware maker with no
 # games of its own: its tab lists the games its devices (Pocket, Duo, Super Nt, Mega Sg,
 # Nt mini Noir) can play. Makers without a tab of their own share "Other".
-TAB_ALL, TAB_ANALOGUE, TAB_OTHER = "All", "Analogue", "Other"
+# "PS5" is a console tab next to Sony: the PS5 and PS4 games a PS5 can install, with the
+# PS5Upload tools (Send to PS5).
+TAB_ALL, TAB_ANALOGUE, TAB_OTHER, TAB_PS5 = "All", "Analogue", "Other", "PS5"
+TAB_PS5_SYSTEMS = ("Sony PlayStation 5", "Sony PlayStation 4")
 MAKER_TABS = ["Nintendo", "Sony", "Sega", "Atari", "NEC", "SNK", "Commodore", "Arcade"]
-TABS = [TAB_ALL, "Nintendo", "Sony", "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
+TABS = [TAB_ALL, "Nintendo", "Sony", TAB_PS5, "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
         "Commodore", "Arcade", TAB_OTHER]
 TAB_TIPS = {TAB_ALL: "every game", TAB_ANALOGUE: "games Analogue devices can play",
+            TAB_PS5: "PS5 and PS4 games, sent to a PS5 with PS5Upload",
             TAB_OTHER: "Bandai, Coleco, Mattel, Vectrex and other makers, plus unidentified files"}
 
 
@@ -354,6 +361,8 @@ def in_tab(system: str, tab: str) -> bool:
         return True
     if tab == TAB_ANALOGUE:
         return system in ANALOGUE_SYSTEMS
+    if tab == TAB_PS5:
+        return system in TAB_PS5_SYSTEMS
     return tab_of(system) == tab
 
 
@@ -365,6 +374,8 @@ def tab_counts(systems) -> Counter:
         c[tab_of(system)] += 1
         if system in ANALOGUE_SYSTEMS:
             c[TAB_ANALOGUE] += 1
+        if system in TAB_PS5_SYSTEMS:
+            c[TAB_PS5] += 1
     return c
 
 
@@ -2539,6 +2550,230 @@ def switch_files(paths) -> list:
 
 
 # --------------------------------------------------------------------------
+# PS5Upload (github.com/phantomptr/ps5upload, GPL-3.0)
+# --------------------------------------------------------------------------
+# PS5Upload sends games to a jailbroken PS5. Its desktop app runs an "engine",
+# a local HTTP API (no password, this computer only) at http://127.0.0.1:19113
+# while the app is open. We only call that API - no PS5Upload code is copied
+# or bundled - so the user's own PS5Upload does the upload and install, and its
+# queue shows the progress. Routes used (engine 13.x, see its API.md):
+#   GET  /api/version            -> {"version", "default_console", ...}
+#   POST /api/queue              {"console", "kind": "install",
+#                                 "request": {"source": {"host_file": path}}, "label"}
+#                                -> 201 with the queued item {"id", "status", ...}
+#   GET  /api/queue?console=     -> the console's line of work
+# The PS5 itself needs PS5Upload's helper payload running (the app's Connection
+# page sends it) and fake-package support (kstuff) to install .pkg files.
+PS5U_URL = "https://github.com/phantomptr/ps5upload/releases"
+PS5U_ENGINE = "http://127.0.0.1:19113"
+PS5U_SYSTEMS = TAB_PS5_SYSTEMS  # what a PS5 can install
+
+
+def ps5u_candidates() -> list:
+    """Usual places for PS5Upload.exe (setup.exe installs per user; the .zip is portable)."""
+    dirs = [APP_DIR, APP_DIR / "PS5Upload", APP_DIR / "tools" / "PS5Upload"]
+    for var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        v = os.environ.get(var)
+        if v:
+            dirs += [Path(v) / "PS5Upload", Path(v) / "Programs" / "PS5Upload"]
+    dirs.append(Path.home() / "PS5Upload")
+    return [d / "PS5Upload.exe" for d in dirs]
+
+
+def find_ps5upload(custom: str = ""):
+    """Path of the PS5Upload app, or None. A saved/picked path wins."""
+    if custom:
+        p = Path(custom).expanduser()
+        return str(p) if p.exists() else None
+    for n in ("PS5Upload", "ps5upload", "ps5-upload"):
+        found = shutil.which(n)
+        if found:
+            return found
+    for p in ps5u_candidates():
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def ps5u_engine_url(url: str = "") -> str:
+    url = (url or PS5U_ENGINE).strip().rstrip("/")
+    if not re.match(r"^https?://", url, re.I):
+        url = "http://" + url
+    return url
+
+
+def ps5u_call(engine: str, method: str, path: str, body=None, timeout: float = 10):
+    """One call to the PS5Upload engine: (HTTP status, decoded JSON or None).
+    Status 0 means the engine couldn't be reached (the app isn't open)."""
+    import urllib.error
+    import urllib.request
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(ps5u_engine_url(engine) + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json",
+                                          "Accept": "application/json"})
+    # the engine is on this computer / the LAN: never through a system proxy
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            status, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, None
+    try:
+        return status, json.loads(raw.decode("utf-8", "replace")) if raw else None
+    except ValueError:
+        return status, None
+
+
+def ps5u_error(status: int, reply) -> str:
+    """Words for a failed engine call."""
+    if status == 0:
+        return "PS5Upload isn't running (its engine didn't answer)"
+    msg = (reply or {}).get("error") if isinstance(reply, dict) else None
+    return f"{msg or 'error'} (HTTP {status})"
+
+
+def ps5u_installable(rom) -> bool:
+    """A PS4 / PS5 .pkg - what PS5Upload can install on a PS5."""
+    return (rom.path.suffix.lower() == ".pkg" and bool(rom.pkg)
+            and rom.system in PS5U_SYSTEMS)
+
+
+def ps5u_queue_item(console: str, rom) -> dict:
+    """Body of POST /api/queue that installs one package from this computer."""
+    pkg = rom.pkg or {}
+    label = pkg.get("title") or rom.path.stem
+    if pkg.get("title_id"):
+        label += f" [{pkg['title_id']}]"
+    return {"console": console.strip(), "kind": "install", "label": label[:200],
+            "request": {"source": {"host_file": str(Path(rom.path).resolve())}}}
+
+
+def ps5u_send_worker(engine: str, console: str, roms, q, cancel):
+    """Adds each package to the engine's queue. Messages:
+      ("ps5u_progress", i, total, name)
+      ("ps5u_done", [(name, ok, detail)], stopped)"""
+    results, stopped = [], False
+    for i, r in enumerate(roms, 1):
+        if cancel.is_set():
+            stopped = True
+            break
+        q.put(("ps5u_progress", i, len(roms), r.path.name))
+        status, reply = ps5u_call(engine, "POST", "/api/queue", ps5u_queue_item(console, r))
+        ok = status in (200, 201) and isinstance(reply, dict) and bool(reply.get("id"))
+        results.append((r.path.name, ok, reply.get("status", "queued") if ok
+                        else ps5u_error(status, reply)))
+        if status == 0:  # engine gone: the rest would fail the same way
+            break
+    q.put(("ps5u_done", results, stopped))
+
+
+# PS5Upload's Workshop also makes an installable (fake) PS5 / PS4 package from a decrypted game
+# folder: POST /api/fpkg/build {"source", "output_dir", "compression"} -> 202 {"job_id"}, then
+# GET /api/jobs/{id} -> {"status": "running" (with "stage": {id, index, count, done, total}) |
+# "done" (with "dest", the package) | "failed" (with "error")}; POST /api/jobs/{id}/cancel stops
+# it. Compression levels (Kraken, like Sony's packages): fast, balanced, smallest, or stored
+# (none). "balanced" is PS5Upload's default and the one its FAQ recommends: almost as small as
+# smallest and several times faster to make. The level only trades build time for size; only
+# "stored" changes what the console reads (try it if a compressed package won't start).
+PS5U_PKG_LEVELS = {"fast": "Fast", "balanced": "Balanced (recommended)",
+                   "smallest": "Smallest", "stored": "Stored (no compression)"}
+PS5U_PKG_LEVEL = "balanced"
+PS5U_STAGES = {"check": "Checking the game", "plan": "Laying out", "compress": "Compressing",
+               "write": "Writing", "verify": "Verifying"}
+
+
+def ps5u_level(level: str) -> str:
+    return level if level in PS5U_PKG_LEVELS else PS5U_PKG_LEVEL
+
+
+def ps5u_build_body(source, out_dir, level: str) -> dict:
+    body = {"source": str(Path(source).resolve()), "compression": ps5u_level(level)}
+    if out_dir:
+        body["output_dir"] = str(Path(out_dir).resolve())
+    return body
+
+
+def ps5u_game_folder_problem(folder) -> str:
+    """Why `folder` isn't a decrypted game folder PS5Upload can package ('' if it looks fine)."""
+    p = Path(folder)
+    if not p.is_dir():
+        return "not a folder"
+    if not (p / "eboot.bin").is_file():
+        return "no eboot.bin in it (pick the folder with eboot.bin and sce_sys)"
+    if not (p / "sce_sys").is_dir():
+        return "no sce_sys folder in it"
+    return ""
+
+
+def ps5u_build_worker(engine: str, source, out_dir, level: str, console: str, q, cancel,
+                      poll: float = 1.0):
+    """Makes a package with PS5Upload, then (with a console) queues its install. Messages:
+      ("ps5u_build_progress", stage words, done, total)
+      ("ps5u_build_done", ok, package path or error, install note, stopped)"""
+    import time
+    status, reply = ps5u_call(engine, "POST", "/api/fpkg/build",
+                              ps5u_build_body(source, out_dir, level))
+    job = reply.get("job_id") if isinstance(reply, dict) else None
+    if status not in (200, 202) or not job:
+        q.put(("ps5u_build_done", False, ps5u_error(status, reply), "", False))
+        return
+    misses = 0
+    while True:
+        if cancel.is_set():
+            ps5u_call(engine, "POST", f"/api/jobs/{job}/cancel", {})
+            q.put(("ps5u_build_done", False, "stopped", "", True))
+            return
+        status, st = ps5u_call(engine, "GET", f"/api/jobs/{job}")
+        if status != 200 or not isinstance(st, dict):
+            misses += 1
+            if misses >= 5:
+                q.put(("ps5u_build_done", False, ps5u_error(status, st), "", False))
+                return
+            time.sleep(poll)
+            continue
+        misses = 0
+        state = st.get("status")
+        if state == "done":
+            break
+        if state in ("failed", "cancelled"):
+            q.put(("ps5u_build_done", False, st.get("error") or state, "", state == "cancelled"))
+            return
+        stage = st.get("stage") or {}
+        q.put(("ps5u_build_progress", PS5U_STAGES.get(stage.get("id"), "Working"),
+               stage.get("done", 0), stage.get("total", 0)))
+        time.sleep(poll)
+    pkg = st.get("dest", "")
+    note = ""
+    if console and pkg:
+        item = {"console": console.strip(), "kind": "install", "label": Path(pkg).stem[:200],
+                "request": {"source": {"host_file": pkg}}}
+        status, reply = ps5u_call(engine, "POST", "/api/queue", item)
+        note = ("Queued its install on " + console.strip() + "."
+                if status in (200, 201) else "Couldn't queue its install: "
+                + ps5u_error(status, reply))
+    q.put(("ps5u_build_done", True, pkg, note, False))
+
+
+def ps5u_queue_report(items) -> str:
+    """The engine's queue (GET /api/queue) as text."""
+    if isinstance(items, dict):
+        items = items.get("items", [])
+    lines = []
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        line = f"[{it.get('status', '?')}] {it.get('label', it.get('id', ''))}"
+        if it.get("verdict"):
+            line += f" - {it['verdict']}"
+        if it.get("error"):
+            line += f"\n    {it['error']}"
+        lines.append(line)
+    return "\n".join(lines) or "The queue is empty."
+
+
+# --------------------------------------------------------------------------
 # Game covers
 # Sources, in order: a cover you set yourself, an image next to the ROM
 # (same name, or in a covers / boxart folder), the icon stored in the clear in
@@ -4397,6 +4632,10 @@ class App(tk.Tk):
         self.nca_btn = ttk.Button(fbar, text="Check NCAs...", command=self.open_nca_check)
         self.nca_btn.pack(side="right", padx=(0, 16))
         self._switch_btns = (self.compress_btn, self.nsz_btn, self.nca_btn)
+        # PS5 tab: PS5Upload (phantomptr/ps5upload) installs the PS4 / PS5 packages on a PS5.
+        # Packed only while the PS5 tab is open (see _on_tab_change).
+        self.ps5u_btn = ttk.Button(bar, text="Send to PS5...", style="Accent.TButton",
+                                   command=self.open_ps5upload)
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -4433,6 +4672,8 @@ class App(tk.Tk):
             self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
         self.menu.add_command(label="Switch: check NCA integrity / sort...",
                               command=self.open_nca_check)
+        self.menu.add_separator()
+        self.menu.add_command(label="PS5: send to PS5 (PS5Upload)...", command=self.open_ps5upload)
         self.menu.add_separator()
         self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
         self.menu.add_command(label="Find cover", command=self.find_cover_now)
@@ -4575,6 +4816,7 @@ class App(tk.Tk):
         m.add_separator()
         m.add_command(label="Switch NSZ settings...", command=self.open_switch_tools)
         m.add_command(label="Switch NCA integrity check...", command=self.open_nca_check)
+        m.add_command(label="PS5Upload (send to PS5)...", command=self.open_ps5upload)
         m.add_separator()
         m.add_command(label=f"About {APP_NAME}", command=self.show_about)
 
@@ -5313,6 +5555,7 @@ class App(tk.Tk):
             return
         for b in self._switch_btns:  # Switch tools only where Switch games can be listed
             b.state(["!disabled"] if name in (TAB_ALL, "Nintendo") else ["disabled"])
+        self._show_ps5_tools(name == TAB_PS5)
         if name == self.tab and getattr(self, "_tabs_ready", False):
             return
         self._tabs_ready = True
@@ -5323,6 +5566,20 @@ class App(tk.Tk):
         self._update_tabs()
         self._update_sidebar(tabs=False)
         self.refresh()
+
+    def _show_ps5_tools(self, on):
+        """The PS5 tab swaps the (unused there) Switch buttons for Send to PS5."""
+        if on == bool(self.ps5u_btn.winfo_manager()):
+            return
+        if on:
+            for b in self._switch_btns:
+                b.pack_forget()
+            self.ps5u_btn.pack(side="left", padx=(16, 0))
+        else:
+            self.ps5u_btn.pack_forget()
+            self.compress_btn.pack(side="left", padx=(16, 0))
+            self.nsz_btn.pack(side="left", padx=(8, 0))
+            self.nca_btn.pack(side="right", padx=(0, 16))
 
     def _update_sidebar(self, tabs=True):
         self._update_ps_row()
@@ -5340,7 +5597,7 @@ class App(tk.Tk):
         self.side_title.config(text="Systems" if self.tab == TAB_ALL else f"{self.tab} systems")
         everything = ("All ROMs" if self.tab == TAB_ALL else f"All {self.tab}")
         self.side.insert("", "end", iid="__all__", text=f"{everything}   ({sum(counts.values()):,})")
-        flat = len(makers) == 1 and self.tab in MAKER_TABS  # one maker: no maker level needed
+        flat = len(makers) == 1 and self.tab in MAKER_TABS + [TAB_PS5]  # one maker: no maker level needed
         for mk in sorted(makers, key=lambda m: (m == "_Unknown", m.lower())):
             parent = ""
             if not flat:
@@ -6058,6 +6315,275 @@ class App(tk.Tk):
                          args=(plan, opts.get("mode", "move"), self.q, self.cancel),
                          daemon=True).start()
 
+    # ---- PS5Upload (PS5 tab) ------------------------------------------------------------
+    def _ps5u_opts(self) -> dict:
+        o = {"engine": PS5U_ENGINE, "console": "", "app": "", "pkg_level": PS5U_PKG_LEVEL,
+             "pkg_out": "", "pkg_install": True}
+        o.update({k: v for k, v in dict(self.cfg.get("ps5upload", {})).items() if k in o})
+        return o
+
+    def _ps5u_targets(self):
+        """Selected PS4 / PS5 packages, or every one shown in the list.
+        Returns (packages, from_selection, other_files_skipped)."""
+        sel = self._selected_roms()
+        pool = sel or [self.by_uid[int(i)] for i in self.tree.get_children()
+                       if int(i) in self.by_uid]
+        roms = [r for r in pool if ps5u_installable(r)]
+        return roms, bool(sel), len(pool) - len(roms)
+
+    def _launch_ps5upload(self, saved: str):
+        exe = find_ps5upload(saved) or find_ps5upload()
+        if not exe:
+            if messagebox.askyesno(APP_NAME, "PS5Upload wasn't found.\n\nIt's a free app "
+                                   "(GPL-3.0) by phantomptr. Open its download page?"):
+                webbrowser.open(PS5U_URL)
+            return None
+        cmd = (["open", exe] if sys.platform == "darwin" and exe.endswith(".app") else [exe])
+        try:
+            subprocess.Popen(cmd, cwd=str(Path(exe).parent))
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't start PS5Upload:\n{e}")
+            return None
+        return exe
+
+    def open_ps5upload(self):
+        """Send PS4 / PS5 packages to a PS5 through the user's own PS5Upload app."""
+        if self.busy:
+            return
+        opts = self._ps5u_opts()
+        roms, sel, skipped = self._ps5u_targets()
+        dlg = tk.Toplevel(self)
+        dlg.title("PS5 - send with PS5Upload")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="PS5Upload (github.com/phantomptr/ps5upload) installs PS4 and PS5 "
+                  ".pkg files on a jailbroken PS5. Keep the PS5Upload app open on this "
+                  "computer, with the PS5 connected in its Connection page (helper sent). "
+                  "Each package is added to PS5Upload's queue and streamed from this "
+                  "computer to the PS5; follow the install in PS5Upload. Fake packages need "
+                  "kstuff on the PS5.",
+                  style="Muted.TLabel", wraplength=560, justify="left").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+        what = (f"{len(roms):,} {'selected' if sel else 'listed'} PS4 / PS5 package(s)"
+                if roms else "No PS4 / PS5 .pkg files " + ("selected" if sel else "in the list"))
+        if skipped:
+            what += f" ({skipped:,} other file(s) skipped)"
+        ttk.Label(frm, text=what, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        engine_var = tk.StringVar(value=opts["engine"])
+        console_var = tk.StringVar(value=opts["console"])
+        app_var = tk.StringVar(value=opts["app"] or find_ps5upload() or "")
+        ttk.Label(frm, text="PS5 address").grid(row=2, column=0, sticky="w", padx=(0, 10))
+        ttk.Entry(frm, textvariable=console_var, width=40).grid(row=2, column=1, sticky="ew")
+        ttk.Label(frm, text="PS5Upload engine").grid(row=3, column=0, sticky="w", padx=(0, 10),
+                                                    pady=(6, 0))
+        ttk.Entry(frm, textvariable=engine_var, width=40).grid(row=3, column=1, sticky="ew",
+                                                              pady=(6, 0))
+        ttk.Label(frm, text="PS5Upload app").grid(row=4, column=0, sticky="w", padx=(0, 10),
+                                                 pady=(6, 0))
+        ttk.Entry(frm, textvariable=app_var, width=40).grid(row=4, column=1, sticky="ew",
+                                                           pady=(6, 0))
+
+        def pick_app():
+            f = filedialog.askopenfilename(
+                parent=dlg, title="Locate PS5Upload",
+                filetypes=[("PS5Upload", "PS5Upload*"), ("Programs", "*.exe"), ("All files", "*")])
+            if f:
+                app_var.set(f)
+        ttk.Button(frm, text="Browse...", command=pick_app).grid(row=4, column=2, padx=(8, 0),
+                                                                pady=(6, 0))
+        status_var = tk.StringVar(value="Checking PS5Upload...")
+        ttk.Label(frm, textvariable=status_var, style="Muted.TLabel", wraplength=560,
+                  justify="left").grid(row=5, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        def in_background(call, done):
+            """Run `call` off the UI thread, then `done(result)` on it (if the window's open)."""
+            box = []
+            threading.Thread(target=lambda: box.append(call()), daemon=True).start()
+
+            def wait():
+                if not dlg.winfo_exists():
+                    return
+                if box:
+                    done(box[0])
+                else:
+                    dlg.after(100, wait)
+            dlg.after(100, wait)
+
+        def check():
+            status_var.set("Checking PS5Upload...")
+            eng = engine_var.get()
+
+            def done(res):
+                status, reply = res
+                if status == 200 and isinstance(reply, dict):
+                    dc = reply.get("default_console") or ""
+                    if dc and not console_var.get().strip():
+                        console_var.set(dc)
+                    status_var.set(f"PS5Upload {reply.get('version', '?')} is running.")
+                else:
+                    status_var.set(ps5u_error(status, reply)
+                                   + ". Open PS5Upload, then press Check.")
+            in_background(lambda: ps5u_call(eng, "GET", "/api/version", timeout=4), done)
+
+        def show_queue():
+            eng, con = engine_var.get(), console_var.get().strip()
+            from urllib.parse import quote
+            path = "/api/queue" + (f"?console={quote(con)}" if con else "")
+
+            def done(res):
+                status, reply = res
+                if status == 200:
+                    self._show_text("PS5Upload queue", ps5u_queue_report(reply), wrap="word")
+                else:
+                    status_var.set(ps5u_error(status, reply))
+            in_background(lambda: ps5u_call(eng, "GET", path), done)
+
+        # Make a package (PS5Upload Workshop): decrypted game folder -> installable .pkg
+        mk = ttk.LabelFrame(frm, text="Make a package from a game folder (PS5Upload Workshop)",
+                            padding=10)
+        mk.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        mk.columnconfigure(1, weight=1)
+        game_var = tk.StringVar()
+        out_var = tk.StringVar(value=opts["pkg_out"])
+        level_names = list(PS5U_PKG_LEVELS.values())
+        level_var = tk.StringVar(value=PS5U_PKG_LEVELS[ps5u_level(opts["pkg_level"])])
+        inst_var = tk.BooleanVar(value=bool(opts["pkg_install"]))
+
+        def pick_dir(var, title):
+            d = filedialog.askdirectory(parent=dlg, title=title,
+                                        initialdir=var.get() or str(Path.home()))
+            if d:
+                var.set(d)
+        for row, (label, var, title) in enumerate((
+                ("Game folder", game_var, "Decrypted game folder (eboot.bin + sce_sys)"),
+                ("Save into", out_var, "Folder for the package"))):
+            ttk.Label(mk, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10),
+                                           pady=(0 if row == 0 else 6, 0))
+            ttk.Entry(mk, textvariable=var, width=40).grid(row=row, column=1, sticky="ew",
+                                                          pady=(0 if row == 0 else 6, 0))
+            ttk.Button(mk, text="Browse...", command=lambda v=var, t=title: pick_dir(v, t)).grid(
+                row=row, column=2, padx=(8, 0), pady=(0 if row == 0 else 6, 0))
+        ttk.Label(mk, text="Compression").grid(row=2, column=0, sticky="w", padx=(0, 10),
+                                               pady=(6, 0))
+        ttk.Combobox(mk, textvariable=level_var, values=level_names, state="readonly",
+                     width=26).grid(row=2, column=1, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(mk, text="Install it on the PS5 when it's made", variable=inst_var).grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ttk.Label(mk, text="Balanced is PS5Upload's default: almost as small as Smallest and "
+                  "several times faster. The level only trades time for size; Stored skips "
+                  "compression (try it if a package installs but won't start). Empty "
+                  "\"Save into\" = PS5Upload's own output folder.",
+                  style="Muted.TLabel", wraplength=540, justify="left").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        def level_key():
+            return next((k for k, v in PS5U_PKG_LEVELS.items() if v == level_var.get()),
+                        PS5U_PKG_LEVEL)
+
+        def save():
+            self.cfg["ps5upload"] = {"engine": ps5u_engine_url(engine_var.get()),
+                                     "console": console_var.get().strip(),
+                                     "app": app_var.get().strip(),
+                                     "pkg_level": level_key(),
+                                     "pkg_out": out_var.get().strip(),
+                                     "pkg_install": inst_var.get()}
+            self._save_config()
+
+        def make():
+            save()
+            problem = ps5u_game_folder_problem(game_var.get().strip())
+            if problem:
+                messagebox.showwarning(APP_NAME, f"Pick a decrypted game folder: {problem}.",
+                                       parent=dlg)
+                return
+            if inst_var.get() and not console_var.get().strip():
+                messagebox.showwarning(APP_NAME, "Type the PS5's IP address to install it, or "
+                                       "untick the install box.", parent=dlg)
+                return
+            dlg.destroy()
+            self.run_ps5u_build(game_var.get().strip(), self.cfg["ps5upload"])
+        ttk.Button(mk, text="Make package", command=make).grid(row=5, column=2, sticky="e",
+                                                               pady=(8, 0))
+
+        def launch():
+            save()
+            exe = self._launch_ps5upload(app_var.get().strip())
+            if exe:
+                app_var.set(exe)
+                save()
+                status_var.set("Starting PS5Upload... press Check once it's open.")
+
+        def go(start):
+            save()
+            if start and not console_var.get().strip():
+                messagebox.showwarning(APP_NAME, "Type the PS5's IP address (the one in "
+                                       "PS5Upload's Connection page).", parent=dlg)
+                return
+            dlg.destroy()
+            if start:
+                self.run_ps5upload(roms, self.cfg["ps5upload"])
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        ttk.Button(btns, text="Open PS5Upload", command=launch).pack(side="left")
+        ttk.Button(btns, text="Check", command=check).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Show queue", command=show_queue).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="Close", command=lambda: go(False)).pack(side="right")
+        ttk.Button(btns, text=f"Send {len(roms):,} to PS5", style="Accent.TButton",
+                   command=lambda: go(True),
+                   state="normal" if roms else "disabled").pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: go(False))
+        dlg.protocol("WM_DELETE_WINDOW", lambda: go(False))
+        check()
+
+    def run_ps5upload(self, roms, opts):
+        if self.busy or not roms:
+            return
+        self._ps5u_run = dict(opts)
+        self._set_busy(True, f"Sending {len(roms):,} package(s) to PS5Upload...")
+        threading.Thread(target=ps5u_send_worker,
+                         args=(opts["engine"], opts["console"], list(roms), self.q, self.cancel),
+                         daemon=True).start()
+
+    def run_ps5u_build(self, folder, opts):
+        if self.busy:
+            return
+        console = opts["console"] if opts.get("pkg_install") else ""
+        self._set_busy(True, f"PS5Upload is making a package of {Path(folder).name} "
+                       f"({PS5U_PKG_LEVELS[ps5u_level(opts.get('pkg_level'))]})...")
+        threading.Thread(target=ps5u_build_worker,
+                         args=(opts["engine"], folder, opts.get("pkg_out", ""),
+                               opts.get("pkg_level", PS5U_PKG_LEVEL), console, self.q,
+                               self.cancel), daemon=True).start()
+
+    def _ps5u_build_done(self, ok, detail, note, stopped):
+        if ok:
+            self._set_busy(False, f"Package made: {detail}" + (f" {note}" if note else ""))
+            messagebox.showinfo(APP_NAME, f"PS5Upload made the package:\n{detail}"
+                                + (f"\n\n{note}" if note else ""))
+        else:
+            self._set_busy(False, "Stopped." if stopped else "Making the package failed.")
+            if not stopped:
+                messagebox.showerror(APP_NAME, f"PS5Upload couldn't make the package:\n{detail}")
+
+    def _ps5u_done(self, results, stopped):
+        ok = [r for r in results if r[1]]
+        bad = [r for r in results if not r[1]]
+        console = (getattr(self, "_ps5u_run", {}) or {}).get("console", "the PS5")
+        summary = (("Stopped. " if stopped else "") + f"Queued {len(ok):,} package(s) in "
+                   f"PS5Upload for {console}" + (f", {len(bad):,} failed" if bad else "") + ".")
+        self._set_busy(False, summary)
+        if not results:
+            return
+        self._show_text("Send to PS5", summary + "\n\nPS5Upload installs them one at a time; "
+                        "follow them in its queue (or Show queue in Send to PS5...).\n\n" +
+                        "\n".join(f"{'OK  ' if good else 'FAIL'} {name}: {detail}"
+                                  for name, good, detail in results), wrap="word")
+
     def install_nsz(self):
         if self.busy:
             return
@@ -6223,6 +6749,19 @@ class App(tk.Tk):
             self.status_var.set(f"Checking NCAs {i:,}/{total:,}: {name} - {pct:.0f}%")
         elif kind == "nca_done":
             self._nca_done(*msg[1:])
+        elif kind == "ps5u_progress":
+            _, i, total, name = msg
+            self.progress.config(mode="determinate", maximum=max(total, 1), value=i - 1)
+            self.status_var.set(f"Sending to PS5Upload {i:,}/{total:,}: {name}")
+        elif kind == "ps5u_done":
+            self._ps5u_done(*msg[1:])
+        elif kind == "ps5u_build_progress":
+            _, stage, done, total = msg
+            self.progress.config(mode="determinate", maximum=max(total, 1), value=done)
+            pct = f" - {done * 100 / total:.0f}%" if total else ""
+            self.status_var.set(f"PS5Upload: {stage}{pct}")
+        elif kind == "ps5u_build_done":
+            self._ps5u_build_done(*msg[1:])
         elif kind == "nsz_installed":
             _, ok, out = msg
             self._set_busy(False, "nsz installed." if ok else "Installing nsz failed.")
