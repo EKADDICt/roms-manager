@@ -53,6 +53,10 @@ What it does
   * Sony tab: sends PS4/PS5 .pkg files to a jailbroken PS5 through PS5Upload
     (github.com/phantomptr/ps5upload, GPL-3.0), via its local API on port
     19113. PS5Upload is a separate app; it is called, not bundled.
+  * Sony tab: launches the PS4/PS5 exploit host (ps-exploit-host-full.exe,
+    github.com/soniciso1/poopicker) - an offline DNS + HTTP/HTTPS host that
+    serves the jailbreak sites to the console. It is a separate app you supply;
+    roms-manager only starts it with its documented options, bundling no code.
 """
 from __future__ import annotations
 
@@ -2770,6 +2774,92 @@ def ps5u_queue_report(items) -> str:
 
 
 # --------------------------------------------------------------------------
+# Exploit Host (github.com/soniciso1/poopicker -> ps-exploit-host-full.exe)
+# --------------------------------------------------------------------------
+# The exploit host is a standalone Windows app (C99/Win32; no license is given,
+# so it is only launched - never bundled, copied or rebuilt here). It runs an
+# offline DNS spoofer + HTTP/HTTPS server on this PC with the PS4 / PS5 exploit
+# sites baked into the exe. You point the console's DNS at this PC and open the
+# User's Guide in the console browser; it serves the chosen jailbreak chain and
+# blocks firmware-update hosts so an update can't wipe the jailbreak. We only
+# start the user's own exe with the command-line options it documents, so the
+# user's own tool does the hosting and roms-manager touches none of its code.
+EXPLOIT_HOST_URL = "https://github.com/soniciso1/poopicker"
+# exe base names we recognise (ps-exploit-host-full.exe is the packed full build)
+EXPLOIT_HOST_NAMES = ("ps-exploit-host-full", "ps-exploit-host", "poopicker-host",
+                      "exploit-host")
+# Sites documented as bundled in the exe. The exe's own --list-sites is the
+# authoritative, up-to-date list; this is only a fallback for the dropdown.
+EXPLOIT_HOST_SITES = ("poopicker", "p2jb", "p2jb-dev", "poopsploit", "poopsploit-dev",
+                      "luasauce", "luasaucedev")
+
+
+def exploit_host_candidates() -> list:
+    """Usual places for the exploit-host exe (it is portable - often just
+    dropped on a drive next to nothing else)."""
+    dirs = [APP_DIR, APP_DIR / "ExploitHost", APP_DIR / "tools" / "ExploitHost",
+            Path.home(), Path.home() / "ExploitHost"]
+    for var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+        v = os.environ.get(var)
+        if v:
+            dirs.append(Path(v))
+    return [d / (n + ".exe") for d in dirs for n in EXPLOIT_HOST_NAMES]
+
+
+def find_exploit_host(custom: str = ""):
+    """Path of the exploit-host exe, or None. A saved / picked path wins."""
+    if custom:
+        p = Path(custom).expanduser()
+        return str(p) if p.exists() else None
+    for n in EXPLOIT_HOST_NAMES:
+        found = shutil.which(n)
+        if found:
+            return found
+    for p in exploit_host_candidates():
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def exploit_host_cmd(exe: str, opts: dict) -> list:
+    """Command line to start the exploit host from the saved options."""
+    cmd = [exe]
+    ip = (opts.get("ip") or "").strip()
+    if ip:
+        cmd += ["--ip", ip]
+    site = (opts.get("guide_site") or "").strip()
+    if site:
+        cmd += ["--guide-site", site]
+    if opts.get("allow_updates"):          # off by default: keep update-blocking on
+        cmd.append("--allow-updates")
+    if opts.get("allow_game_updates"):
+        cmd.append("--allow-game-updates")
+    extra = (opts.get("extra") or "").strip()
+    if extra:
+        try:
+            cmd += shlex.split(extra, posix=False)
+        except ValueError:
+            cmd += extra.split()
+    return cmd
+
+
+def exploit_host_sites(exe: str) -> list:
+    """The exe's bundled site list via `--list-sites`, or the documented
+    fallback. Best effort: the exe is a GUI-subsystem build, so its stdout may
+    not reach a pipe - we try, with a short timeout, and never block the UI."""
+    try:
+        out = subprocess.run([exe, "--list-sites", "--console"], capture_output=True,
+                             text=True, timeout=8, cwd=str(Path(exe).parent))
+        names = [ln.strip() for ln in (out.stdout or "").splitlines()
+                 if ln.strip() and " " not in ln.strip()]
+        if names:
+            return names
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return list(EXPLOIT_HOST_SITES)
+
+
+# --------------------------------------------------------------------------
 # Game covers
 # Sources, in order: a cover you set yourself, an image next to the ROM
 # (same name, or in a covers / boxart folder), the icon stored in the clear in
@@ -4634,6 +4724,9 @@ class App(tk.Tk):
         # Packed only while the Sony tab is open (see _on_tab_change).
         self.ps5u_btn = ttk.Button(bar, text="Send to PS5...", style="Accent.TButton",
                                    command=self.open_ps5upload)
+        # Sony tab: exploit host (soniciso1/poopicker) jailbreaks the PS4 / PS5 itself.
+        self.exploit_btn = ttk.Button(bar, text="Exploit Host...",
+                                      command=self.open_exploit_host)
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -4672,6 +4765,8 @@ class App(tk.Tk):
                               command=self.open_nca_check)
         self.menu.add_separator()
         self.menu.add_command(label="PS5: send to PS5 (PS5Upload)...", command=self.open_ps5upload)
+        self.menu.add_command(label="PS4 / PS5: exploit host (jailbreak)...",
+                              command=self.open_exploit_host)
         self.menu.add_separator()
         self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
         self.menu.add_command(label="Find cover", command=self.find_cover_now)
@@ -4815,6 +4910,8 @@ class App(tk.Tk):
         m.add_command(label="Switch NSZ settings...", command=self.open_switch_tools)
         m.add_command(label="Switch NCA integrity check...", command=self.open_nca_check)
         m.add_command(label="PS5Upload (send to PS5)...", command=self.open_ps5upload)
+        m.add_command(label="PS4 / PS5 exploit host (jailbreak)...",
+                      command=self.open_exploit_host)
         m.add_separator()
         m.add_command(label=f"About {APP_NAME}", command=self.show_about)
 
@@ -5566,15 +5663,18 @@ class App(tk.Tk):
         self.refresh()
 
     def _show_ps5_tools(self, on):
-        """The Sony tab swaps the (unused there) Switch buttons for Send to PS5."""
+        """The Sony tab swaps the (unused there) Switch buttons for the PS5 tools:
+        Send to PS5 (PS5Upload) and the Exploit Host (jailbreak the console)."""
         if on == bool(self.ps5u_btn.winfo_manager()):
             return
         if on:
             for b in self._switch_btns:
                 b.pack_forget()
             self.ps5u_btn.pack(side="left", padx=(16, 0))
+            self.exploit_btn.pack(side="left", padx=(8, 0))
         else:
             self.ps5u_btn.pack_forget()
+            self.exploit_btn.pack_forget()
             self.compress_btn.pack(side="left", padx=(16, 0))
             self.nsz_btn.pack(side="left", padx=(8, 0))
             self.nca_btn.pack(side="right", padx=(0, 16))
@@ -6343,6 +6443,154 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Couldn't start PS5Upload:\n{e}")
             return None
         return exe
+
+    def _exploit_opts(self) -> dict:
+        o = {"app": "", "ip": "", "guide_site": "", "allow_updates": False,
+             "allow_game_updates": False, "extra": ""}
+        o.update({k: v for k, v in dict(self.cfg.get("exploithost", {})).items() if k in o})
+        return o
+
+    def _launch_exploit_host(self, saved: str, opts: dict):
+        exe = find_exploit_host(saved) or find_exploit_host()
+        if not exe:
+            if messagebox.askyesno(APP_NAME, "The exploit host wasn't found.\n\nIt's "
+                                   "ps-exploit-host-full.exe, the offline PS4 / PS5 exploit "
+                                   "host by soniciso1 (github.com/soniciso1/poopicker). Open "
+                                   "its page to download it?"):
+                webbrowser.open(EXPLOIT_HOST_URL)
+            return None
+        try:
+            subprocess.Popen(exploit_host_cmd(exe, opts), cwd=str(Path(exe).parent))
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't start the exploit host:\n{e}")
+            return None
+        return exe
+
+    def open_exploit_host(self):
+        """Launch the user's own PS4 / PS5 exploit host (soniciso1/poopicker)."""
+        if self.busy:
+            return
+        opts = self._exploit_opts()
+        dlg = tk.Toplevel(self)
+        dlg.title("Sony - PS4 / PS5 Exploit Host")
+        dlg.transient(self)
+        dlg.configure(bg=BG)
+        frm = ttk.Frame(dlg, padding=18)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+        ttk.Label(frm, text="The exploit host (ps-exploit-host-full.exe, "
+                  "github.com/soniciso1/poopicker) jailbreaks a PS4 / PS5 you own. It runs an "
+                  "offline DNS + HTTP/HTTPS server on this PC with the exploit sites built in, "
+                  "and blocks firmware-update hosts so an update can't wipe the jailbreak. "
+                  "roms-manager only starts your own copy - it bundles none of it.\n\n"
+                  "To use it: start the host here (run it as administrator so it can use "
+                  "ports 53/80/443), set the console's DNS - primary and secondary - to this "
+                  "PC's IP, then open the console's User's Guide. Pick the chain for your "
+                  "firmware (e.g. poopsploit on PS5 FW 12.00 and below, p2jb above).",
+                  style="Muted.TLabel", wraplength=560, justify="left").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        app_var = tk.StringVar(value=opts["app"] or find_exploit_host() or "")
+        ip_var = tk.StringVar(value=opts["ip"])
+        site_var = tk.StringVar(value=opts["guide_site"])
+        allow_var = tk.BooleanVar(value=bool(opts["allow_updates"]))
+        gallow_var = tk.BooleanVar(value=bool(opts["allow_game_updates"]))
+        extra_var = tk.StringVar(value=opts["extra"])
+
+        ttk.Label(frm, text="Exploit host app").grid(row=1, column=0, sticky="w", padx=(0, 10))
+        ttk.Entry(frm, textvariable=app_var, width=40).grid(row=1, column=1, sticky="ew")
+
+        def pick_app():
+            f = filedialog.askopenfilename(
+                parent=dlg, title="Locate the exploit host",
+                filetypes=[("Exploit host", "*exploit-host*"), ("Exploit host", "*poopicker*"),
+                           ("Programs", "*.exe"), ("All files", "*")])
+            if f:
+                app_var.set(f)
+        ttk.Button(frm, text="Browse...", command=pick_app).grid(row=1, column=2, padx=(8, 0))
+
+        ttk.Label(frm, text="This PC's IP").grid(row=2, column=0, sticky="w", padx=(0, 10),
+                                                 pady=(6, 0))
+        ttk.Entry(frm, textvariable=ip_var, width=40).grid(row=2, column=1, sticky="ew",
+                                                           pady=(6, 0))
+        ttk.Label(frm, text="(blank = auto-detect)", style="Muted.TLabel").grid(
+            row=2, column=2, sticky="w", padx=(8, 0), pady=(6, 0))
+
+        ttk.Label(frm, text="User's Guide site").grid(row=3, column=0, sticky="w", padx=(0, 10),
+                                                      pady=(6, 0))
+        site_combo = ttk.Combobox(frm, textvariable=site_var, values=list(EXPLOIT_HOST_SITES),
+                                  width=38)
+        site_combo.grid(row=3, column=1, sticky="ew", pady=(6, 0))
+
+        status_var = tk.StringVar(value="")
+
+        def refresh_sites():
+            exe = find_exploit_host(app_var.get().strip())
+            if not exe:
+                status_var.set("Exploit host not found - pick it with Browse.")
+                return
+            status_var.set("Reading the host's site list...")
+
+            def work():
+                sites = exploit_host_sites(exe)
+
+                def done():
+                    if not dlg.winfo_exists():
+                        return
+                    site_combo.configure(values=sites)
+                    status_var.set("Sites: " + ", ".join(sites))
+                dlg.after(0, done)
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(frm, text="List sites", command=refresh_sites).grid(
+            row=3, column=2, padx=(8, 0), pady=(6, 0))
+
+        ttk.Checkbutton(frm, text="Allow console firmware updates (don't block them)",
+                        variable=allow_var, style="Card.TCheckbutton").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        ttk.Checkbutton(frm, text="Allow game / title patch updates",
+                        variable=gallow_var, style="Card.TCheckbutton").grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(2, 0))
+
+        ttk.Label(frm, text="Extra options").grid(row=6, column=0, sticky="w", padx=(0, 10),
+                                                  pady=(8, 0))
+        ttk.Entry(frm, textvariable=extra_var, width=40).grid(row=6, column=1, columnspan=2,
+                                                             sticky="ew", pady=(8, 0))
+        ttk.Label(frm, textvariable=status_var, style="Muted.TLabel", wraplength=560,
+                  justify="left").grid(row=7, column=0, columnspan=3, sticky="w", pady=(10, 0))
+
+        def collect():
+            return {"app": app_var.get().strip(), "ip": ip_var.get().strip(),
+                    "guide_site": site_var.get().strip(),
+                    "allow_updates": allow_var.get(),
+                    "allow_game_updates": gallow_var.get(),
+                    "extra": extra_var.get().strip()}
+
+        def save():
+            self.cfg["exploithost"] = collect()
+            self._save_config()
+
+        def launch():
+            save()
+            exe = self._launch_exploit_host(app_var.get().strip(), self.cfg["exploithost"])
+            if exe:
+                app_var.set(exe)
+                save()
+                status_var.set("Starting the exploit host... run it as administrator, then "
+                               "set the console's DNS to this PC and open the User's Guide.")
+
+        def close():
+            save()
+            dlg.destroy()
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(14, 0))
+        ttk.Button(btns, text="Download page",
+                   command=lambda: webbrowser.open(EXPLOIT_HOST_URL)).pack(side="left")
+        ttk.Button(btns, text="Close", command=close).pack(side="right")
+        ttk.Button(btns, text="Start exploit host", style="Accent.TButton",
+                   command=launch).pack(side="right", padx=(0, 8))
+        dlg.bind("<Escape>", lambda e: close())
+        dlg.protocol("WM_DELETE_WINDOW", close)
 
     def open_ps5upload(self):
         """Send PS4 / PS5 packages to a PS5 through the user's own PS5Upload app."""
