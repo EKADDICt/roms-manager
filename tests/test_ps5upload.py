@@ -110,6 +110,67 @@ ro.ps5u_send_worker(eng, "x", [game], q, cancel)
 m = [q.get() for _ in range(q.qsize())]
 ck("Stop before sending", m == [("ps5u_done", [], True)], m)
 
+# ---- making a package (Workshop) with the recommended compression
+ck("Balanced is the default level", ro.PS5U_PKG_LEVEL == "balanced"
+   and "recommended" in ro.PS5U_PKG_LEVELS["balanced"])
+ck("unknown level -> balanced", ro.ps5u_level("ultra") == "balanced" and ro.ps5u_level("stored") == "stored")
+game_dir = tmp / "PPSA01234-app"; (game_dir / "sce_sys").mkdir(parents=True)
+ck("folder check: eboot missing", "eboot.bin" in ro.ps5u_game_folder_problem(game_dir))
+(game_dir / "eboot.bin").write_bytes(b"x")
+ck("folder check: ok", ro.ps5u_game_folder_problem(game_dir) == "")
+ck("build body", ro.ps5u_build_body(game_dir, "", "balanced")
+   == {"source": str(game_dir.resolve()), "compression": "balanced"})
+polls = {"n": 0}
+def jobs_get(self):
+    polls["n"] += 1
+    if polls["n"] < 3:
+        self._send(200, {"status": "running", "stage": {"id": "compress", "index": 2, "count": 5,
+                                                         "done": polls["n"], "total": 4}})
+    else:
+        self._send(200, {"status": "done", "dest": "/out/PPSA01234.pkg"})
+old_get, old_post = Engine.do_GET, Engine.do_POST
+def do_GET(self):
+    if self.path.startswith("/api/jobs/"):
+        seen.append(("GET", self.path, None)); return jobs_get(self)
+    return old_get(self)
+def do_POST(self):
+    if self.path == "/api/fpkg/build":
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        seen.append(("POST", self.path, body))
+        if not body["source"].endswith("-app"):
+            return self._send(400, {"error": "no param.json", "code": "bad_request"})
+        return self._send(202, {"job_id": "job-1"})
+    if self.path.startswith("/api/jobs/"):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        seen.append(("POST", self.path, None))
+        return self._send(200, {"ok": True})
+    return old_post(self)
+Engine.do_GET, Engine.do_POST = do_GET, do_POST
+seen.clear(); q = queue.Queue()
+ro.ps5u_build_worker(eng, game_dir, "", "balanced", "192.168.1.20", q, threading.Event(), poll=0)
+m = [q.get() for _ in range(q.qsize())]
+ck("build: sent balanced", seen[0][:2] == ("POST", "/api/fpkg/build")
+   and seen[0][2]["compression"] == "balanced", seen[:1])
+ck("build: progress words", m[0] == ("ps5u_build_progress", "Compressing", 1, 4), m[:1])
+ck("build: done with the package", m[-1][:3] == ("ps5u_build_done", True, "/out/PPSA01234.pkg"), m[-1])
+ck("build: install queued", seen[-1][1] == "/api/queue" and seen[-1][2]["request"]
+   == {"source": {"host_file": "/out/PPSA01234.pkg"}} and "Queued" in m[-1][3], (seen[-1], m[-1]))
+seen.clear(); polls["n"] = 9; q = queue.Queue()
+ro.ps5u_build_worker(eng, game_dir, "", "fast", "", q, threading.Event(), poll=0)
+m = [q.get() for _ in range(q.qsize())]
+ck("build without a console: nothing queued", all(p != "/api/queue" for _, p, _ in seen)
+   and m[-1][1] and m[-1][3] == "", (seen, m))
+q = queue.Queue()
+ro.ps5u_build_worker(eng, tmp, "", "balanced", "", q, threading.Event(), poll=0)
+m = [q.get() for _ in range(q.qsize())]
+ck("build refused -> error words", m == [("ps5u_build_done", False,
+   "no param.json (HTTP 400)", "", False)], m)
+seen.clear(); polls["n"] = 0; c2 = threading.Event(); c2.set(); q = queue.Queue()
+ro.ps5u_build_worker(eng, game_dir, "", "balanced", "", q, c2, poll=0)
+m = [q.get() for _ in range(q.qsize())]
+ck("Stop cancels the job", ("POST", "/api/jobs/job-1/cancel") in [(a, b) for a, b, _ in seen]
+   and m[-1][-1] is True, (seen, m))
+
 srv.shutdown(); srv.server_close()
 st, rep = ro.ps5u_call(eng, "GET", "/api/version", timeout=2)
 ck("engine gone -> 0", st == 0 and rep is None, (st, rep))

@@ -216,7 +216,15 @@ phantomptr, which installs them on a jailbroken PS5.
 - **Open PS5Upload** starts the app (it is looked for on PATH, next to this app, and in
   `%LOCALAPPDATA%\PS5Upload`), or offers its download page. **Check** says whether it is running
   and fills in the PS5's address when PS5Upload has a default console.
-- The PS5 address, engine address and app path are saved in the settings file.
+- **Make a package from a game folder.** The same window can have PS5Upload's Workshop turn a
+  decrypted game folder (the one with `eboot.bin` and `sce_sys`) into an installable fake
+  package (`POST /api/fpkg/build`), then optionally queue its install on the PS5.
+  **Compression** defaults to **Balanced**, PS5Upload's own default and the level its FAQ
+  recommends: almost as small as **Smallest** and several times faster to make. **Fast** is a
+  bit larger. The level only trades build time for size. **Stored** skips compression: try it
+  if a compressed package installs but won't start. The package is built by PS5Upload on this
+  computer and saved in **Save into** (or PS5Upload's own output folder).
+- The PS5 address, engine address, app path and package options are saved in the settings file.
 
 ## Game covers
 Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
