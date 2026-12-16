@@ -38,7 +38,8 @@ What it does
   * Scans a folder (and optionally subfolders) for ROMs / disc images
   * Detects the system from the file extension, or from the folder name
     for ambiguous files (.zip, .7z, .iso, .bin, .chd ...)
-  * Reads the region from the file name tags: (USA), (Europe), (Japan) ...
+  * Reads the region from the file name tags: (USA), (Europe), (Japan) ..., then from
+    the ROM header / disc serial; games of region-free consoles show as World
   * Finds exact duplicates (MD5) and lets you skip them or set them aside
   * Moves or copies everything into a tidy library:
         System/            System/Region/            System/A-Z/
@@ -453,6 +454,7 @@ class Rom:
     how: str = ""   # how the system was identified (Header, Extension, ...)
     note: str = ""  # detail about the identification
     pkg: dict = None  # PlayStation .pkg metadata (read_pkg), None for other files
+    region_how: str = ""  # where the region came from (Name, Header, Region-free console...)
 
 
 def safe(name: str) -> str:
@@ -467,26 +469,320 @@ def human(n: float) -> str:
     return f"{n:.1f} TB"
 
 
+# Codes found in release names beside the full region words of REGION_MAP.
+_NAME_REGION_CODES = {
+    # TOSEC / scene country codes (none of them is a No-Intro language code)
+    "us": "USA", "eu": "Europe", "jp": "Japan", "kr": "Korea", "cn": "China",
+    "br": "Brazil", "au": "Australia", "tw": "Taiwan", "hk": "Hong Kong",
+    "pal": "Europe", "ntsc-u": "USA", "ntscu": "USA", "ntsc-us": "USA", "ntsc-j": "Japan",
+    "ntscj": "Japan", "ntsc-k": "Korea",
+    # region-free releases
+    "region free": "World", "region-free": "World", "regionfree": "World", "rf": "World",
+    "all regions": "World", "all": "World", "international": "World", "int": "World",
+}
+# GoodTools packs several one-letter codes in one tag: (UE), (JU), (JUE).
+_GOODTOOLS_LETTERS = {"J": "Japan", "U": "USA", "E": "Europe"}
+
+
+def join_regions(found: list) -> str:
+    """['USA', 'Europe'] -> 'USA/Europe'; three or more regions, or any 'World' -> 'World'."""
+    found = list(dict.fromkeys(r for r in found if r))
+    if not found:
+        return "Unknown"
+    if "World" in found or len(found) > 2:
+        return "World"
+    return "/".join(found)
+
+
+def _tag_regions(part: str) -> list:
+    key = part.strip().lower()
+    hit = REGION_MAP.get(key) or _NAME_REGION_CODES.get(key)
+    if hit:
+        return [hit]
+    s = part.strip()
+    if 2 <= len(s) <= 4 and s.isupper() and len(set(s)) == len(s) \
+            and all(c in _GOODTOOLS_LETTERS for c in s):
+        return [_GOODTOOLS_LETTERS[c] for c in s]
+    if "-" in s:  # TOSEC: (US-EU), (EU-JP)
+        bits = [REGION_MAP.get(b.lower()) or _NAME_REGION_CODES.get(b.lower())
+                for b in s.split("-")]
+        if all(bits):
+            return bits
+    return []
+
+
 def parse_region(name: str) -> str:
     found = []
     for tag in re.findall(r"\(([^)]*)\)", name):
-        for part in re.split(r"[,/]", tag):
-            region = REGION_MAP.get(part.strip().lower())
-            if region and region not in found:
-                found.append(region)
+        if tag.strip().lower() in _NAME_REGION_CODES or "region free" in tag.lower():
+            found += _tag_regions(tag) or ["World"]
+            continue
+        for part in re.split(r"[,/+]|\s-\s", tag):
+            found += _tag_regions(part)
+    if not found:  # [USA], [EU], [Region Free]: square brackets (no one-letter codes, those are flags)
+        for tag in re.findall(r"\[([^\]]*)\]", name):
+            for part in re.split(r"[,/+]", tag):
+                if len(part.strip()) >= 2:
+                    found += _tag_regions(part)
     if not found and " " not in name:  # scene style: Title_USA_GBA-GROUP
         toks = [t.lower() for t in re.split(r"[._-]+", name)]
         for i, t in enumerate(toks):
             if t == "ntsc" and i + 1 < len(toks):
                 t += toks[i + 1]
             region = SCENE_REGIONS.get(t)
-            if region and region not in found:
+            if region:
                 found.append(region)
+        if any(r != "World" for r in found):  # Super_Mario_World_USA: 'World' is the title
+            found = [r for r in found if r != "World"]
     if not found:
-        return "Unknown"
-    if len(found) <= 2:
-        return "/".join(found)
-    return "World"
+        found = [serial_region(m.group(1)) for m in _SERIAL_RE.finditer(name)]
+        found += [_CID_REGIONS.get(m.group(0)[0], "") for m in _CID_RE.finditer(name)]
+    return join_regions(found)
+
+
+# ---- region from product codes and headers --------------------------------
+_SERIAL_RE = re.compile(r"(?<![A-Za-z])([A-Z]{4})[-_ ]?\d{3}\.?\d{2}(?!\d)")
+_DISC_SERIALS = {  # PS1 / PS2 disc serial prefixes
+    "SLUS": "USA", "SCUS": "USA", "PAPX": "Japan",
+    "SLES": "Europe", "SCES": "Europe", "SCED": "Europe", "SLED": "Europe",
+    "SLPS": "Japan", "SLPM": "Japan", "SCPS": "Japan", "SCPM": "Japan", "SIPS": "Japan",
+    "SCAJ": "Asia", "SLAJ": "Asia", "SCKA": "Korea", "SLKA": "Korea",
+}
+_SERIAL_LETTER = {"U": "USA", "E": "Europe", "J": "Japan", "A": "Asia", "H": "Asia",
+                  "K": "Korea"}
+_VITA_SERIAL = {"A": "USA", "E": "USA", "B": "Europe", "F": "Europe", "C": "Japan",
+                "G": "Japan", "D": "Asia", "H": "Asia"}
+
+
+def serial_region(code: str) -> str:
+    """Region of a Sony product code prefix: SLUS -> USA, ULES -> Europe, BLJM -> Japan,
+    NPUB -> USA, PCSE -> USA. '' when it isn't one."""
+    code = code.upper()
+    if code in _DISC_SERIALS:
+        return _DISC_SERIALS[code]
+    if len(code) == 4 and code[0] in "BU" and code[1] in "LC":  # PSP UMD / PS3 Blu-ray
+        return _SERIAL_LETTER.get(code[2], "")
+    if len(code) == 4 and code[:2] == "NP" and code[3].isalpha():  # PSN (PSP / PS3)
+        return _SERIAL_LETTER.get(code[2], "")
+    if code[:3] == "PCS":  # PS Vita
+        return _VITA_SERIAL.get(code[3:4], "")
+    return ""
+
+
+# The last letter of a Nintendo game code (AGB-AXVE, NTR-ADME, DOL-GALE, CTR-P-AXCE).
+_GAMECODE_REGIONS = {
+    "E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France", "I": "Italy",
+    "S": "Spain", "H": "Netherlands", "K": "Korea", "C": "China", "U": "Australia",
+    "X": "Europe", "Y": "Europe", "Z": "Europe", "W": "Taiwan", "R": "Russia",
+    "O": "World", "T": "USA", "V": "Europe", "N": "Canada", "B": "Brazil", "A": "World",
+}
+_N64_REGIONS = {"E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France",
+                "I": "Italy", "S": "Spain", "U": "Australia", "X": "Europe", "Y": "Europe",
+                "A": "Asia", "B": "Brazil", "C": "China", "K": "Korea", "N": "Canada",
+                "H": "Netherlands", "W": "Scandinavia"}
+_SNES_REGIONS = {0: "Japan", 1: "USA", 2: "Europe", 3: "Scandinavia", 4: "Europe",
+                 5: "Europe", 6: "France", 7: "Netherlands", 8: "Spain", 9: "Germany",
+                 10: "Italy", 11: "China", 13: "Korea", 15: "Canada", 16: "Brazil",
+                 17: "Australia"}
+# Sega disc area symbols (Saturn, Dreamcast): J Japan, T Taiwan/Asia, U USA, E Europe ...
+_REGION_ORDER = ("USA", "Europe", "Japan")
+_SEGA_AREAS = {"J": "Japan", "T": "Asia", "U": "USA", "E": "Europe", "B": "Brazil",
+               "K": "Korea", "A": "Asia", "L": "Brazil"}
+
+
+def _game_code_region(code: bytes, table=None) -> str:
+    """Region from the last letter of a 4-character game code, '' if it doesn't look like one."""
+    try:
+        s = code.decode("ascii")
+    except UnicodeDecodeError:
+        return ""
+    if len(s) != 4 or not all(c.isupper() or c.isdigit() for c in s):
+        return ""
+    return (table or _GAMECODE_REGIONS).get(s[3], "")
+
+
+def _genesis_region(field: bytes) -> str:
+    """Mega Drive region field at 0x1F0: 'JUE' letters or one hex digit of flags."""
+    s = field.decode("ascii", "ignore").strip(" \x00")
+    if not s:
+        return ""
+    if len(s) == 1 and s in "123456789ABCDEF":  # new style: bit 0 Japan, 2 USA, 3 Europe
+        v = int(s, 16)
+        return join_regions([r for bit, r in ((4, "USA"), (8, "Europe"), (1, "Japan"))
+                             if v & bit]) if v & 0xD else ""
+    found = [{"U": "USA", "E": "Europe", "J": "Japan"}.get(c, "") for c in s.upper()]
+    return join_regions(found) if any(found) else ""
+
+
+def _sega_area(symbols: bytes) -> str:
+    found = [_SEGA_AREAS.get(c, "") for c in symbols.decode("ascii", "ignore").strip()]
+    if any(r in _REGION_ORDER for r in found):  # 'JT' is a Japanese disc, not Japan/Asia
+        found = [r for r in found if r in _REGION_ORDER]
+    return join_regions(found) if any(found) else ""
+
+
+def _n64_z64(head: bytes) -> bytes:
+    """First bytes of an N64 ROM in big-endian (z64) order."""
+    magic = head[:4]
+    if magic == b"\x37\x80\x40\x12":  # v64: byte-swapped pairs
+        return bytes(b for i in range(0, len(head) - 1, 2) for b in (head[i + 1], head[i]))
+    if magic == b"\x40\x12\x37\x80":  # n64: little-endian words
+        return b"".join(head[i:i + 4][::-1] for i in range(0, len(head) - 3, 4))
+    return head
+
+
+def head_region(head: bytes, system: str, size: int = 0) -> str:
+    """Region written in a cartridge ROM header -> region text, '' if none or unclear."""
+    n = len(head)
+    if system == "Game Boy Advance" and n > 0xB3 and head[0xB2] == 0x96:
+        return _game_code_region(head[0xAC:0xB0])
+    if system == "Nintendo DS" and n > 0xC4 and head[0xC0:0xC4] == b"\x24\xff\xae\x51":
+        return _game_code_region(head[0x0C:0x10])
+    if system == "Nintendo 64" and n >= 0x40 and head[:4] in (
+            b"\x80\x37\x12\x40", b"\x37\x80\x40\x12", b"\x40\x12\x37\x80"):
+        z = _n64_z64(head[:0x40])
+        return _N64_REGIONS.get(chr(z[0x3E]), "") if z[0x3E] else ""
+    if system == "Nintendo 3DS" and n > 0x160:
+        base = 0
+        if head[0x100:0x104] == b"NCSD":
+            base = int.from_bytes(head[0x120:0x124], "little") * 0x200
+        if base + 0x160 <= n and head[base + 0x100:base + 0x104] == b"NCCH":
+            code = head[base + 0x150:base + 0x160].split(b"\x00", 1)[0]
+            m = re.fullmatch(rb"(?:CTR|KTR)-[A-Z]-([A-Z0-9]{4})", code)
+            if m:
+                return _game_code_region(m.group(1))
+        return ""
+    if system in ("Game Boy", "Game Boy Color") and n > 0x14A and head[0x104:0x10C] == _GB_LOGO:
+        # 0 = sold in Japan (trusted only with a licensee code); 1 just means "not Japan"
+        return "Japan" if head[0x14A] == 0 and head[0x14B] not in (0, 0xFF) else ""
+    if system in ("Sega Genesis", "Sega 32X") and n > 0x1F3 and head[0x100:0x104] == b"SEGA":
+        return _genesis_region(head[0x1F0:0x1F3])
+    if system in ("Sega Master System", "Sega Game Gear"):
+        for off in (0x7FF0, 0x3FF0, 0x1FF0):
+            for pad in (0, 512):
+                o = off + pad
+                if head[o:o + 8] == b"TMR SEGA" and o + 15 < n:
+                    code = head[o + 15] >> 4
+                    return {3: "Japan", 4: "USA/Europe", 5: "Japan", 7: "World"}.get(code, "")
+        return ""
+    if system == "Super Nintendo":
+        hdr = 512 if size % 1024 == 512 else 0
+        for base in (0x7FC0, 0xFFC0, 0x40FFC0):
+            o = base + hdr
+            if o + 0x20 > n:
+                continue
+            comp = head[o + 0x1C] | (head[o + 0x1D] << 8)
+            chk = head[o + 0x1E] | (head[o + 0x1F] << 8)
+            if comp ^ chk == 0xFFFF and comp not in (0, 0xFFFF):
+                return _SNES_REGIONS.get(head[o + 0x19], "")
+        return ""
+    if system == "Nintendo GameCube & Wii":
+        if head[:4] == b"WBFS" and n > 0x206:
+            return _game_code_region(head[0x200:0x204])
+        if head[:4] in (b"RVZ\x01", b"WIA\x01") and n > 0x5C:
+            return _game_code_region(head[0x58:0x5C])
+        if head[0x1C:0x20] == b"\xc2\x33\x9f\x3d" or head[0x18:0x1C] == b"\x5d\x1c\x9e\xa3":
+            return _game_code_region(head[0:4])
+    return ""
+
+
+def _disc_region(f, system: str) -> str:
+    """Region of a CD/DVD image: Sega area symbols, Sony serial in SYSTEM.CNF / UMD_DATA.BIN."""
+    layout = _disc_layout(f)
+    s0 = _read_user(f, 0, layout, 0x200)
+    if s0[:15] == b"SEGA SEGASATURN":
+        return _sega_area(s0[0x40:0x50])
+    if s0[:15] == b"SEGA SEGAKATANA":
+        return _sega_area(s0[0x30:0x38])
+    if s0[:14] == b"SEGADISCSYSTEM":
+        return _genesis_region(s0[0x1F0:0x1F3])
+    pvd = _read_user(f, 16, layout)
+    if pvd[:6] != b"\x01CD001":
+        return ""
+    for name, (extent, fsize) in _iso_root(f, pvd, layout).items():
+        if name.startswith("SYSTEM.CNF") or name.startswith("UMD_DATA.BIN"):
+            txt = _read_user(f, extent, layout)[:max(min(fsize, 2048), 1)]
+            m = _SERIAL_RE.search(txt.decode("ascii", "ignore").upper())
+            if m and serial_region(m.group(1)):
+                return serial_region(m.group(1))
+    return ""
+
+
+def _pbp_region(f) -> str:
+    """PSP / PS1 classics EBOOT.PBP: DISC_ID in its PARAM.SFO."""
+    f.seek(0)
+    h = f.read(0x28)
+    if h[:4] != b"\x00PBP":
+        return ""
+    start, end = int.from_bytes(h[8:12], "little"), int.from_bytes(h[12:16], "little")
+    if not 0 < end - start <= 0x10000:
+        return ""
+    f.seek(start)
+    disc_id = str(parse_sfo(f.read(end - start)).get("DISC_ID", ""))
+    return serial_region(disc_id[:4]) if re.fullmatch(r"[A-Z]{4}\d{5}", disc_id) else ""
+
+
+def content_region(path: Path, system: str) -> str:
+    """Region read from the file itself (header, game code, disc serial), '' if none."""
+    ext = path.suffix.lower()
+    try:
+        if ext == ".zip":
+            with zipfile.ZipFile(path) as zf:
+                infos = sorted((i for i in zf.infolist() if not i.is_dir()),
+                               key=lambda i: -i.file_size)
+                for info in infos[:4]:
+                    with zf.open(info) as fh:
+                        region = head_region(fh.read(0x10200), system, info.file_size)
+                    if region:
+                        return region
+            return ""
+        targets = [path]
+        if ext in (".cue", ".gdi"):
+            targets = read_refs(path)[:3]
+        for target in targets:
+            with open(target, "rb") as f:
+                head = f.read(0x10200)
+                region = head_region(head, system, target.stat().st_size)
+                if not region and head[:4] == b"\x00PBP":
+                    region = _pbp_region(f)
+                if not region and target.stat().st_size >= 0x8800 and (
+                        target.suffix.lower() in _DISC_EXTS or ext in (".cue", ".gdi")):
+                    region = _disc_region(f, system)
+            if region:
+                return region
+    except (OSError, ValueError, zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        pass
+    return ""
+
+
+# Consoles whose games play on every console of the family, whatever their region:
+# with no region in the name or header the game is shown as World.
+REGION_FREE_SYSTEMS = {
+    "Nintendo Switch", "Game Boy", "Game Boy Color", "Game Boy Advance", "Nintendo DS",
+    "Pokemon Mini", "Sega Game Gear", "Atari Lynx", "Neo Geo Pocket", "Neo Geo Pocket Color",
+    "Sony PSP", "Sony PS Vita", "Sony PlayStation 3", "Megaduck", "Watara Supervision",
+    "Vectrex",
+}
+# Consoles only ever sold in Japan.
+JAPAN_ONLY_SYSTEMS = {"Famicom Disk System", "WonderSwan", "WonderSwan Color",
+                      "Nintendo 64DD"}
+
+
+def detect_region(path: Path, system: str, deep: bool = True) -> tuple:
+    """Region of a game -> (region, how). Release name first, then the file's header or
+    serial (deep scans), then the console: region-free consoles give World."""
+    region = parse_region(path.name)
+    if region != "Unknown":
+        return region, "Name"
+    if deep:
+        region = content_region(path, system)
+        if region:
+            return region, "Header"
+    if system in REGION_FREE_SYSTEMS:
+        return "World", "Region-free console"
+    if system in JAPAN_ONLY_SYSTEMS:
+        return "Japan", "Japan-only console"
+    return "Unknown", ""
 
 
 def letter_group(name: str) -> str:
@@ -1264,11 +1560,12 @@ def scan_folder(root: Path, recursive: bool, progress=lambda n: None, deep: bool
         system, how, note = identify(p, root, size, deep)
         if p.suffix.lower() not in known and how not in ("Header", "Archive"):
             continue
-        rom = Rom(p, system, size, parse_region(p.name), comps, how=how, note=note)
+        region, region_how = detect_region(p, system, deep)
+        rom = Rom(p, system, size, region, comps, how=how, note=note, region_how=region_how)
         if deep and how == "Header" and p.suffix.lower() == ".pkg":
             rom.pkg = read_pkg(p)
             if rom.pkg and rom.pkg.get("region"):  # the content ID's region is authoritative
-                rom.region = rom.pkg["region"]
+                rom.region, rom.region_how = rom.pkg["region"], "Content ID"
         if p.suffix.lower() == ".nes":
             rom.hdr = nes_header(p)
         elif system == "Nintendo 64" and p.suffix.lower() not in ARCHIVE_EXT:
@@ -6043,12 +6340,12 @@ class App(tk.Tk):
             with open(path, "w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(["File", "Path", "System", "Identified by", "Note", "Region",
-                            "Size (bytes)", "Duplicate of", "Title", "Title ID", "Content ID",
+                            "Region from", "Size (bytes)", "Duplicate of", "Title", "Title ID", "Content ID",
                             "Package type", "Version", "Type"])
                 for r in sorted(rows, key=lambda r: (r.system, r.path.name.lower())):
                     pk = r.pkg or {}
                     w.writerow([r.path.name, str(r.path), r.system, r.how, r.note, r.region,
-                                r.size, r.dup_of, pk.get("title", ""), pk.get("title_id", ""),
+                                getattr(r, "region_how", ""), r.size, r.dup_of, pk.get("title", ""), pk.get("title_id", ""),
                                 pk.get("content_id", ""), pk.get("kind", ""),
                                 pk.get("version", ""), rom_type(r)])
             self.status_var.set(f"Exported {len(rows):,} listed row(s) to {path}")

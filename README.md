@@ -70,8 +70,21 @@ works out the console for each file in this order of trust:
 4. the name of the parent folder.
 
 Multi-file discs (`.cue` + `.bin` tracks, `.gdi`) stay together. **Assign system...** fixes
-anything left Unknown. The region comes from the name tags (`(USA)`, `(Europe)`, scene tags) or
-from a PlayStation content ID.
+anything left Unknown. The region is found in this order:
+
+1. the name tags: `(USA)`, `(Europe)`, `(USA, Europe)`, GoodTools `(UE)` / `(JUE)`, TOSEC `(US)` /
+   `(EU)` / `(JP)`, `[USA]`, scene tags, `(PAL)` / `(NTSC-J)`, `(Region Free)`, a Sony serial
+   (`SLUS-00594`, `ULES-00151`, `BLUS30001`, `PCSE00001`) or a PlayStation content ID;
+2. the file itself (when "Identify by file contents" is on): the game code of GBA, DS, 3DS, N64,
+   GameCube and Wii games, the SNES destination code, the Mega Drive / Sega CD region field,
+   the Saturn and Dreamcast area symbols, the serial in a PS1 / PS2 `SYSTEM.CNF`, a PSP
+   `UMD_DATA.BIN` or an `EBOOT.PBP`, and the content ID of a `.pkg`;
+3. the console: games of region-free consoles (Switch, Game Boy / Color / Advance, DS, PSP,
+   PS Vita, PS3, Game Gear, Lynx, Neo Geo Pocket...) show as **World**; Famicom Disk System,
+   WonderSwan and 64DD games show as Japan.
+
+A game sold in three or more regions, or tagged region-free, also shows as World. Export CSV has
+a "Region from" column that says which of these gave the region.
 
 **Organize** moves or copies the listed games into a tidy layout for the selected device:
 
