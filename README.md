@@ -200,9 +200,8 @@ nothing is decrypted.
   `Title [CUSA01234] [Update] [v01.05].pkg`. Undo restores the old names.
 
 ## Send to PS5 (PS5Upload)
-The **PS5** tab (next to Sony) lists the PS5 and PS4 games, the ones a PS5 can install. Its
-**Send to PS5...** button (also in the right-click menu and in Settings) hands the selected
-packages, or every listed one, to [PS5Upload](https://github.com/phantomptr/ps5upload) by
+The **Sony** tab has the PS5 tools. Its **Send to PS5...** button (also in the right-click menu
+and in Settings) hands the selected PS4 / PS5 packages, or every listed one, to [PS5Upload](https://github.com/phantomptr/ps5upload) by
 phantomptr, which installs them on a jailbroken PS5.
 - **What you need:** the PS5Upload app open on this computer, and the PS5 connected in its
   **Connection** page (helper sent, ELF loader on port 9021). Installing fake packages also

@@ -19,14 +19,12 @@ def ck(l, ok, d=""):
 
 PS5, PS4, PS3 = "Sony PlayStation 5", "Sony PlayStation 4", "Sony PlayStation 3"
 
-# ---- the PS5 tab
-ck("PS5 tab sits right after Sony", ro.TABS.index(ro.TAB_PS5) == ro.TABS.index("Sony") + 1)
-ck("PS5 tab: PS5 and PS4 games only",
-   [ro.in_tab(s, ro.TAB_PS5) for s in (PS5, PS4, PS3, "Sony PSP", "Nintendo Switch")]
-   == [True, True, False, False, False])
-ck("PS5 / PS4 games stay in the Sony tab too", ro.in_tab(PS5, "Sony") and ro.in_tab(PS4, "Sony"))
+# ---- tabs
+ck("no separate PS5 tab any more", "PS5" not in ro.TABS)
+ck("the PS5 tools live on the Sony tab", ro.TAB_PS5_TOOLS == "Sony" and "Sony" in ro.TABS)
+ck("PS5 / PS4 games are in the Sony tab", ro.in_tab(PS5, "Sony") and ro.in_tab(PS4, "Sony"))
 c = ro.tab_counts([PS5, PS4, PS3, "Super Nintendo"])
-ck("counts", (c["All"], c["Sony"], c[ro.TAB_PS5], c["Nintendo"]) == (4, 3, 2, 1), c)
+ck("counts", (c["All"], c["Sony"], c["Nintendo"], c["PS5"]) == (4, 3, 1, 0), c)
 
 # ---- which files are sent
 tmp = Path(tempfile.mkdtemp())
