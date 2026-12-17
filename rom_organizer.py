@@ -1846,12 +1846,98 @@ def name_prefix(rom: Rom, n: int = 3) -> str:
     return (t[:1].upper() + t[1:].lower()) or "_"
 
 
+# ---- rename while sorting: same parts, different orders -----------------
+RENAME_KEEP = "Keep original names"
+RENAME_PATTERNS = {  # menu text: order of the parts; a part a file doesn't have is left out
+    "Title [Region]": ("title", "region"),
+    "[Region] Title": ("region", "title"),
+    "Title [Region] [ID] [vVersion]": ("title", "region", "id", "version"),
+    "Title [ID] [vVersion]": ("title", "id", "version"),
+    "[ID] Title [vVersion]": ("id", "title", "version"),
+    "[ID] [Region] Title [vVersion]": ("id", "region", "title", "version"),
+}
+RENAME_OPTIONS = [RENAME_KEEP] + list(RENAME_PATTERNS)
+_VERSION_TAG = re.compile(r"^(?:v\s?\d[\w.\-]*|rev\s*[\w.]+|version\s*\d[\w.]*)$", re.I)
+_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                   *(f"LPT{i}" for i in range(1, 10))}
+RENAME_MAX = 180  # characters before the extension, well under Windows' 255
+
+
+def _is_region_tag(tag: str) -> bool:
+    parts = [p.strip().lower() for p in re.split(r"[,/]", tag) if p.strip()]
+    return bool(parts) and all(p in REGION_MAP for p in parts)
+
+
+def rename_parts(rom) -> dict:
+    """Title / region / ID / version of a file, for the rename patterns.
+
+    The title keeps every name tag that isn't the region, ID or version (Disc 1, Beta,
+    languages, [UPD]...), so renamed files stay apart and nothing useful is lost."""
+    region = "" if rom.region in ("", "Unknown") else ", ".join(
+        p.strip() for p in rom.region.split("/") if p.strip())
+    info = getattr(rom, "pkg", None)
+    if info and (info.get("title") or "").strip():
+        title = re.sub(r"\s+", " ", info["title"]).strip()
+        if info.get("kind") and info["kind"] != "Game":
+            title += f" [{info['kind']}]"
+        version = info.get("version") or ""
+        return {"title": title, "region": region, "id": info.get("title_id") or "",
+                "version": ("v" + version) if version else ""}
+    stem = rom.path.stem
+    m = re.search(r"[\(\[]", stem)
+    title = (stem[:m.start()] if m else stem).strip(" _-.")
+    tid, version, extras = "", "", []
+    for whole, inner in re.findall(r"([\(\[]([^\)\]]*)[\)\]])", stem):
+        t = inner.strip()
+        if not tid and re.fullmatch(r"0100[0-9A-Fa-f]{12}", t):
+            tid = t.upper()
+        elif not version and _VERSION_TAG.match(t):
+            version = t if t[:1].lower() == "v" else t[:1].upper() + t[1:]
+            version = re.sub(r"^v\s+", "v", version, flags=re.I)
+        elif _is_region_tag(t):
+            continue  # the detected region is used instead
+        else:
+            extras.append(whole)
+    if rom.path.suffix.lower() in (".nsp", ".nsz", ".xci", ".xcz"):
+        kind = switch_kind(rom.path.name)
+        if kind != "Games" and not re.search(r"upd|update|patch|dlc|add-?on",
+                                             " ".join(extras), re.I):
+            extras.append("[Update]" if kind == "Updates" else "[DLC]")
+    if title:
+        title = " ".join([title] + extras)
+    return {"title": title, "region": region, "id": tid, "version": version}
+
+
+def renamed_file(rom, pattern: str) -> str:
+    """New file name for a rename pattern, or "" to keep the current name."""
+    order = RENAME_PATTERNS.get(pattern)
+    if not order or rom.companions:  # disc sets: the .cue names its .bin files
+        return ""
+    parts = rename_parts(rom)
+    if not parts["title"]:
+        return ""
+    bits = []
+    for key in order:
+        val = parts[key]
+        if val:
+            bits.append(val if key == "title" else f"[{val}]")
+    stem = safe(re.sub(r"\s+", " ", " ".join(bits)))
+    if len(stem) > RENAME_MAX:
+        stem = stem[:RENAME_MAX].rstrip(" .")
+    if stem.split(".")[0].upper() in _RESERVED_NAMES:
+        stem += "_"
+    return stem + rom.path.suffix.lower()
+
+
 class Planner:
     """Decides where every ROM goes for the chosen device profile."""
 
     def __init__(self, profile, structure, dup_policy, card, roms, game_folders=False,
-                 extract=False, by_maker=False, rename_pkg=False):
+                 extract=False, by_maker=False, rename_pkg=False, rename=RENAME_KEEP):
         self.profile, self.structure, self.dup_policy = profile, structure, dup_policy
+        self.rename = rename if rename in RENAME_PATTERNS else RENAME_KEEP
+        self.roms = roms
+        self._names = None  # id(rom) -> new file name, collisions already numbered
         self.game_folders = game_folders
         self.extract = extract  # archives get unpacked, so they are not a problem
         self.by_maker = by_maker  # Generic profile: Manufacturer / System / ...
@@ -1941,10 +2027,41 @@ class Planner:
 
     def file_name(self, rom):
         """Name the file gets at its destination."""
+        if self.rename != RENAME_KEEP:
+            if self._names is None:
+                self._names = self._plan_names()
+            return self._names.get(id(rom), rom.path.name)
+        return self._pkg_or_own_name(rom)
+
+    def _pkg_or_own_name(self, rom):
         info = getattr(rom, "pkg", None)
         if self.rename_pkg and info and not rom.companions:
             return pkg_file_name(info, rom.path.suffix.lower()) or rom.path.name
         return rom.path.name
+
+    def _plan_names(self):
+        """Pattern names for every ROM; two that would land on the same name in the same
+        folder get ' (2)', ' (3)'... (files already on disk are numbered when moved)."""
+        names, used, renamed = {}, set(), []
+        for r in self.roms:
+            rel = self.rel_dir(r)
+            if rel is None or r.companions:
+                continue
+            new = renamed_file(r, self.rename)
+            if new:
+                renamed.append((r, rel, new))
+            else:
+                used.add((rel.as_posix().lower(), r.path.name.lower()))
+        for r, rel, new in renamed:
+            folder, stem, ext = rel.as_posix().lower(), new[:-len(r.path.suffix) or None], \
+                r.path.suffix.lower()
+            cand, n = new, 1
+            while (folder, cand.lower()) in used:
+                n += 1
+                cand = f"{stem} ({n}){ext}"
+            used.add((folder, cand.lower()))
+            names[id(r)] = cand
+        return names
 
     def rel_dir(self, rom):
         """Folder (relative to the library / SD root) or None to skip."""
@@ -5193,6 +5310,9 @@ class App(tk.Tk):
         self.maker_var = tk.BooleanVar(value=self.cfg.get("maker", True))
         self.savedirs_var = tk.BooleanVar(value=self.cfg.get("savedirs", False))
         self.pkgname_var = tk.BooleanVar(value=self.cfg.get("pkgname", False))
+        self.rename_var = tk.StringVar(value=self.cfg.get("rename", RENAME_KEEP))
+        if self.rename_var.get() not in RENAME_OPTIONS:
+            self.rename_var.set(RENAME_KEEP)
         if self.dup_var.get() not in DUP_OPTIONS:
             self.dup_var.set(DUP_KEEP)
         ttk.Label(opts, text="Action", style="Card.TLabel").pack(side="left")
@@ -5223,13 +5343,24 @@ class App(tk.Tk):
         self.structure_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.dup_var.trace_add("write", lambda *a: self._schedule_refresh())
         self.pergame_var.trace_add("write", lambda *a: self._schedule_refresh())
+        # rename while sorting: the same parts (title, region, ID, version) in a chosen order
+        rename_row = ttk.Frame(bottom, style="Card.TFrame")
+        rename_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(rename_row, text="Rename files", style="Card.TLabel").pack(side="left")
+        ttk.Combobox(rename_row, textvariable=self.rename_var, values=RENAME_OPTIONS,
+                     state="readonly", width=34).pack(side="left", padx=(8, 0))
+        ttk.Label(rename_row, text="Parts a file doesn't have are left out; other name tags "
+                  "(Disc 1, Beta...) stay with the title. Disc sets keep their names.",
+                  style="CardMuted.TLabel").pack(side="left", padx=(16, 0))
+        self.rename_var.trace_add("write", lambda *a: self._schedule_refresh())
         # PlayStation package options (shown when .pkg files were found, Generic folders)
         self.ps_row = ttk.Frame(bottom, style="Card.TFrame")
         ttk.Checkbutton(self.ps_row, text="Rename PlayStation .pkg files to "
                         "'Title [Title ID] [Type] [vVersion].pkg'", variable=self.pkgname_var,
                         style="Card.TCheckbutton").pack(side="left")
         ttk.Label(self.ps_row, text="Uses the title, ID, type and version stored in each "
-                  "package. 'System / Release type' sorts them into Games, Updates and DLC.",
+                  "package. 'System / Release type' sorts them into Games, Updates and DLC. "
+                  "A 'Rename files' pattern takes over when one is picked.",
                   style="CardMuted.TLabel").pack(side="left", padx=(16, 0))
         # SummerCart64-only options (shown when that device is selected)
         self.sc64_row = ttk.Frame(bottom, style="Card.TFrame")
@@ -5713,7 +5844,7 @@ class App(tk.Tk):
         return Planner(self.profile_var.get(), self.structure_var.get(), self.dup_var.get(),
                        self._card_info(), self.roms, game_folders=self.pergame_var.get(),
                        extract=self.extract_var.get(), by_maker=self.maker_var.get(),
-                       rename_pkg=self.pkgname_var.get())
+                       rename_pkg=self.pkgname_var.get(), rename=self.rename_var.get())
 
     def check_card(self):
         prof = self.profile_var.get()
@@ -7501,6 +7632,7 @@ class App(tk.Tk):
                "pergame": self.pergame_var.get(), "savedirs": self.savedirs_var.get(),
                "maker": self.maker_var.get(), "inplace": self.inplace_var.get(), "extract": self.extract_var.get(),
                "delarch": self.delarch_var.get(), "pkgname": self.pkgname_var.get(),
+               "rename": self.rename_var.get(),
                "covers_online": self.covers_online_var.get(),
                "hide_regions": sorted(self.hidden_regions), "hide_types": sorted(self.hidden_types),
                "tab": self.cfg.get("tab", TAB_ALL), "theme": self.theme}
