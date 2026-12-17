@@ -1783,6 +1783,296 @@ def rom_release_type(rom) -> str:
     return release_type(rom.path.stem)
 
 
+# ---- arcade (MAME / FBNeo) sorting --------------------------------------
+# Arcade zips are named after the emulator's short name (sf2.zip, mslug.zip): the emulator
+# finds a game by that name, so they are never renamed or extracted, only their folder
+# changes. What a game is (working? category? clone of what?) comes from files the user
+# picks: catver.ini (categories) and a MAME / FBNeo DAT (status, parent / clone, BIOS).
+ARCADE = "Arcade"
+ARCADE_CACHE = Path.home() / ".rom_organizer_arcade.json"
+ARCADE_CACHE_VERSION = 1
+ARC_CAT_OFF, ARC_CAT_MAIN, ARC_CAT_FULL = "Off", "Main category", "Category / subcategory"
+ARC_CAT_OPTIONS = [ARC_CAT_OFF, ARC_CAT_MAIN, ARC_CAT_FULL]
+ARCADE_DEFAULTS = {"working": True, "category": ARC_CAT_MAIN, "clones": True, "nongames": True,
+                   "catver": "", "dat": ""}
+ARC_NOT_WORKING = "_Not working"
+ARC_NON_GAMES = "_Non-games"
+ARC_CLONES = "Clones"
+ARC_UNCATEGORIZED = "_Uncategorized"
+# BIOS sets, for when no DAT says so (a DAT's isbios wins)
+ARCADE_BIOS = {"neogeo", "pgm", "naomi", "naomi2", "naomigd", "awbios", "hod2bios", "f355bios",
+               "airlbios", "stvbios", "skns", "cpzn1", "cpzn2", "tps", "taitofx1", "taitogn",
+               "nss", "playch10", "decocass", "megatech", "megaplay", "hikaru", "chihiro",
+               "triforce", "segasp", "sys573", "konamigv", "coh1000c", "coh1000a", "coh1000t",
+               "coh3002c", "coh3002t", "atarisy1", "isgsm", "crysbios", "konendev", "ar_bios",
+               "aleck64", "macsbios", "galgbios", "bubsys", "hng64", "lindbios", "pgm3",
+               "sammymdl", "cdibios", "neocdz", "3dobios", "gq863"}
+
+
+def _arc_nongame_kind(category: str):
+    """Non-game folder for a catver.ini category, or None for a game."""
+    c = (category or "").lower()
+    if not c:
+        return None
+    if c.startswith("system / bios") or c == "bios":
+        return "BIOS"
+    if c.startswith("system / device") or c.startswith("device"):
+        return "Devices"
+    if "mahjong" in c:
+        return "Mahjong"
+    if c.startswith(("casino", "slot machine", "gambling", "medal game", "pachinko",
+                     "pachislot", "lottery", "bingo")):
+        return "Gambling"
+    if c.startswith("quiz"):
+        return "Quiz"
+    if c.startswith("electromechanical"):
+        return "Mechanical"
+    return None
+
+
+def _arc_clean_category(category: str) -> str:
+    """'Fighter / Versus * Mature *' -> 'Fighter / Versus'."""
+    return re.sub(r"\s*\*\s*mature\s*\*\s*", " ", category or "", flags=re.I).strip()
+
+
+def parse_catver(text: str) -> dict:
+    """short name -> category from a catver.ini (only its [Category] section).
+
+    Also reads the per-category layout of progettosnaps' category.ini ([Fighter / Versus]
+    followed by one short name per line)."""
+    cats, section, any_section = {}, "", False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section, any_section = line[1:-1].strip(), True
+            continue
+        if "=" in line:
+            if section.lower() == "category" or not any_section:
+                name, _, cat = line.partition("=")
+                name, cat = name.strip().lower(), _arc_clean_category(cat)
+                if name and cat:
+                    cats[name] = cat
+        elif section and section.lower() not in ("folder_settings", "root_folder", "veradded",
+                                                 "category", "version"):
+            cats.setdefault(line.lower(), _arc_clean_category(section))
+    return cats
+
+
+def _arc_entry(attrs: dict, status: str = "", protection: bool = False) -> dict:
+    e = {}
+    clone = (attrs.get("cloneof") or "").strip().lower()
+    if clone:
+        e["parent"] = clone
+    if attrs.get("isbios") == "yes":
+        e["bios"] = 1
+    if attrs.get("isdevice") == "yes" or attrs.get("runnable") == "no":
+        e["device"] = 1
+    if attrs.get("ismechanical") == "yes":
+        e["mech"] = 1
+    if status:
+        e["status"] = status
+    if protection:
+        e["prot"] = 1
+    return e
+
+
+def parse_dat_xml(source) -> dict:
+    """short name -> {parent, status, bios, device, mech, prot} from a MAME -listxml file or
+    a Logiqx XML DAT (MAME, FBNeo). Streams, so a 250 MB listxml is fine."""
+    import xml.etree.ElementTree as ET
+    out = {}
+    for _, el in ET.iterparse(source, events=("end",)):
+        tag = el.tag.rsplit("}", 1)[-1]
+        if tag not in ("machine", "game"):
+            continue
+        name = (el.get("name") or "").strip().lower()
+        if name:
+            status, prot = "", False
+            drv = next((c for c in el if c.tag.rsplit("}", 1)[-1] == "driver"), None)
+            if drv is not None:
+                status = (drv.get("status") or "").lower()
+                if (drv.get("protection") or "").lower() == "preliminary":
+                    prot = True
+            for c in el:
+                if c.tag.rsplit("}", 1)[-1] == "feature" and c.get("type") == "protection" \
+                        and (c.get("status") or "").lower() == "unemulated":
+                    prot = True
+            out[name] = _arc_entry(dict(el.attrib), status, prot)
+        el.clear()
+    return out
+
+
+_CMP_BLOCK = re.compile(r"^\s*(game|machine|resource)\s*\(", re.M)
+
+
+def parse_dat_cmp(text: str) -> dict:
+    """Same as parse_dat_xml for a ClrMamePro text DAT: game ( name x cloneof y ... )."""
+    out = {}
+    starts = [m for m in _CMP_BLOCK.finditer(text)]
+    for i, m in enumerate(starts):
+        body = text[m.end():starts[i + 1].start() if i + 1 < len(starts) else len(text)]
+        body = re.sub(r"\b(rom|disk|sample|biosset|chip|display|sound|input|dipswitch)\s*\("
+                      r"[^()]*\)", " ", body)  # drop file lists, keep header fields
+        def field_(key):
+            mm = re.search(r"(?<![\w])" + key + r"\s+(\"[^\"]*\"|\S+)", body)
+            return mm.group(1).strip('"') if mm else ""
+        name = field_("name").lower()
+        if not name:
+            continue
+        attrs = {"cloneof": field_("cloneof")}
+        if m.group(1) == "resource":
+            attrs["isbios"] = "yes"
+        drv = re.search(r"driver\s*\(([^()]*)\)", body)
+        status = ""
+        if drv:
+            sm = re.search(r"status\s+(\w+)", drv.group(1))
+            status = sm.group(1).lower() if sm else ""
+        out[name] = _arc_entry(attrs, status)
+    return out
+
+
+def parse_dat_file(path: Path) -> dict:
+    with open(path, "rb") as f:
+        head = f.read(4096).lstrip(b"\xef\xbb\xbf \t\r\n")
+    if head.startswith(b"<"):
+        return parse_dat_xml(str(path))
+    return parse_dat_cmp(Path(path).read_text(encoding="utf-8", errors="replace"))
+
+
+class ArcadeInfo:
+    """What the user's catver.ini and DAT say about arcade sets (all keys lower-case)."""
+
+    def __init__(self, cats=None, dat=None):
+        self.cats = cats or {}
+        self.dat = dat or {}
+
+    def __bool__(self):
+        return bool(self.cats or self.dat)
+
+    @staticmethod
+    def key(rom) -> str:
+        return rom.path.stem.strip().lower()
+
+    def parent(self, name: str) -> str:
+        return self.dat.get(name, {}).get("parent", "")
+
+    def category(self, name: str) -> str:
+        """A clone files under its parent's category, so the family stays together."""
+        par = self.parent(name)
+        return (self.cats.get(par) if par else "") or self.cats.get(name, "")
+
+    def non_game(self, name: str):
+        """BIOS / Devices / Mahjong / Gambling / Quiz / Mechanical, or None for a game."""
+        e = self.dat.get(name, {})
+        if e.get("bios") or (not self.dat and name in ARCADE_BIOS):
+            return "BIOS"
+        if e.get("device"):
+            return "Devices"
+        kind = _arc_nongame_kind(self.cats.get(name, ""))
+        if kind:
+            return kind
+        if e.get("mech"):
+            return "Mechanical"
+        return None
+
+    def working(self, name: str):
+        """True / False from the DAT's driver status, None when the DAT doesn't say.
+        'imperfect' counts as working (MAME's own meaning: playable with flaws);
+        'preliminary' or unemulated protection is not working."""
+        e = self.dat.get(name)
+        if not e:
+            return None
+        if e.get("prot"):
+            return False
+        st = e.get("status", "")
+        if st in ("good", "imperfect"):
+            return True
+        if st == "preliminary":
+            return False
+        return None
+
+
+def _arc_cache_load() -> dict:
+    try:
+        data = json.loads(ARCADE_CACHE.read_text())
+        return data if data.get("v") == ARCADE_CACHE_VERSION else {}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def _arc_file_key(path: Path) -> str:
+    st = path.stat()
+    return f"{path.resolve()}|{st.st_size}|{int(st.st_mtime)}"
+
+
+def load_arcade_info(catver: str = "", dat: str = "", use_cache: bool = True):
+    """ArcadeInfo from the chosen files, plus a list of problems to show. Parsed files are
+    cached (keyed by path, size and date) so a big listxml is only read once."""
+    cache = _arc_cache_load() if use_cache else {}
+    out, problems, changed = {}, [], False
+    for kind, p, parse in (("catver", catver, lambda q: parse_catver(
+            q.read_text(encoding="utf-8", errors="replace"))), ("dat", dat, parse_dat_file)):
+        out[kind] = {}
+        if not p:
+            continue
+        path = Path(p).expanduser()
+        try:
+            k = _arc_file_key(path)
+            hit = cache.get(kind)
+            if hit and hit.get("key") == k:
+                out[kind] = hit["data"]
+                continue
+            data = parse(path)
+            if not data:
+                problems.append(f"{path.name}: no games found in it")
+            out[kind] = data
+            cache[kind] = {"key": k, "data": data}
+            changed = True
+        except Exception as e:  # unreadable / not XML / missing: say so, keep going
+            problems.append(f"{path.name}: {e.__class__.__name__}: {e}")
+    if changed and use_cache:
+        cache["v"] = ARCADE_CACHE_VERSION
+        try:
+            ARCADE_CACHE.write_text(json.dumps(cache))
+        except OSError:
+            pass
+    return ArcadeInfo(out["catver"], out["dat"]), problems
+
+
+def arcade_rel(rom, info: ArcadeInfo, opts: dict, present: set):
+    """Folder under the Arcade folder for one set, or None to leave the normal layout.
+
+    present: short names in the list, so a clone whose parent isn't there stays with
+    the games instead of hiding in Clones."""
+    if rom.system != ARCADE or not info:
+        return None
+    if not (opts.get("nongames", True) or opts.get("working", True) or opts.get("clones", True)
+            or opts.get("category", ARC_CAT_MAIN) != ARC_CAT_OFF):
+        return None  # every arcade option off: the normal folders apply
+    name = ArcadeInfo.key(rom)
+    parts = []
+    if opts.get("nongames", True):
+        kind = info.non_game(name)
+        if kind:
+            return Path(ARC_NON_GAMES) / kind
+    if opts.get("working", True) and info.working(name) is False:
+        parts.append(ARC_NOT_WORKING)
+    mode = opts.get("category", ARC_CAT_MAIN)
+    if mode != ARC_CAT_OFF and info.cats:
+        cat = info.category(name)
+        if not cat:
+            parts.append(ARC_UNCATEGORIZED)
+        else:
+            bits = [safe(b.strip()) for b in cat.split("/") if b.strip()]
+            parts.extend(bits[:1] if mode == ARC_CAT_MAIN else bits)
+    par = info.parent(name)
+    if opts.get("clones", True) and par and par in present:
+        parts.append(ARC_CLONES)
+    return Path(*parts) if parts else Path(".")
+
+
 # ---- list filters: region and type --------------------------------------
 FILTER_REGIONS = ["USA", "Europe", "Japan", "World", "Asia", "Korea", "Brazil", "Other", "Unknown"]
 _REGION_BUCKET = {
@@ -1933,11 +2223,16 @@ class Planner:
     """Decides where every ROM goes for the chosen device profile."""
 
     def __init__(self, profile, structure, dup_policy, card, roms, game_folders=False,
-                 extract=False, by_maker=False, rename_pkg=False, rename=RENAME_KEEP):
+                 extract=False, by_maker=False, rename_pkg=False, rename=RENAME_KEEP,
+                 arcade=None):
         self.profile, self.structure, self.dup_policy = profile, structure, dup_policy
         self.rename = rename if rename in RENAME_PATTERNS else RENAME_KEEP
         self.roms = roms
         self._names = None  # id(rom) -> new file name, collisions already numbered
+        # arcade: (ArcadeInfo, options) for MAME / FBNeo sorting (Generic folders only)
+        self.arcade = arcade if arcade and arcade[0] else None
+        self.arcade_present = ({ArcadeInfo.key(r) for r in roms if r.system == ARCADE}
+                               if self.arcade else set())
         self.game_folders = game_folders
         self.extract = extract  # archives get unpacked, so they are not a problem
         self.by_maker = by_maker  # Generic profile: Manufacturer / System / ...
@@ -2027,6 +2322,8 @@ class Planner:
 
     def file_name(self, rom):
         """Name the file gets at its destination."""
+        if rom.system == ARCADE:
+            return rom.path.name  # MAME / FBNeo find a set by its zip name: never rename
         if self.rename != RENAME_KEEP:
             if self._names is None:
                 self._names = self._plan_names()
@@ -2047,7 +2344,7 @@ class Planner:
             rel = self.rel_dir(r)
             if rel is None or r.companions:
                 continue
-            new = renamed_file(r, self.rename)
+            new = "" if r.system == ARCADE else renamed_file(r, self.rename)
             if new:
                 renamed.append((r, rel, new))
             else:
@@ -2082,7 +2379,9 @@ class Planner:
             base = (Path("Assets") / pid / "common"
                     if self.profile in (PROFILE_POCKET, PROFILE_DUO) else Path(pid))
             key = pid
-        sub = self._base_sub(rom, key)
+        arc = (arcade_rel(rom, self.arcade[0], self.arcade[1], self.arcade_present)
+               if self.arcade and self.profile == PROFILE_GENERIC else None)
+        sub = arc if arc is not None else self._base_sub(rom, key)
         if sub:
             base = base / sub
         label = self.chunk_label.get(id(rom))
@@ -2460,7 +2759,7 @@ def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_
             break
         try:
             target_dir = dest_root / rel
-            if extract and rom.path.suffix.lower() in ARCHIVE_EXT:
+            if extract and rom.path.suffix.lower() in ARCHIVE_EXT and rom.system != ARCADE:
                 extract_rom(rom.path, target_dir, dest_root, log)
                 if delete_archive and mode == "move":
                     rom.path.unlink()
@@ -5372,6 +5671,7 @@ class App(tk.Tk):
         ttk.Label(self.sc64_row, text="Matches the stock SC64 card; the menu keeps saves in "
                   "a 'saves' folder beside each ROM.", style="CardMuted.TLabel"
                   ).pack(side="left", padx=(16, 0))
+        self._build_arcade_row(bottom)
 
         self.progress = ttk.Progressbar(bottom, mode="determinate")
         self.progress.pack(fill="x", pady=(12, 8))
@@ -5793,12 +6093,130 @@ class App(tk.Tk):
             self.refresh()
 
     def _update_ps_row(self):
+        if hasattr(self, "arcade_row"):
+            self._update_arcade_row()
         show = (self.profile_var.get() == PROFILE_GENERIC
                 and any(r.pkg for r in getattr(self, "roms", [])))
         if show and not self.ps_row.winfo_manager():
             self.ps_row.pack(fill="x", pady=(8, 0), before=self.progress)
         elif not show and self.ps_row.winfo_manager():
             self.ps_row.pack_forget()
+
+    # ---- arcade (MAME / FBNeo) sorting -------------------------------------
+    def _build_arcade_row(self, bottom):
+        opts = dict(ARCADE_DEFAULTS, **(self.cfg.get("arcade") or {}))
+        self.arc_working_var = tk.BooleanVar(value=bool(opts["working"]))
+        self.arc_category_var = tk.StringVar(
+            value=opts["category"] if opts["category"] in ARC_CAT_OPTIONS else ARC_CAT_MAIN)
+        self.arc_clones_var = tk.BooleanVar(value=bool(opts["clones"]))
+        self.arc_nongames_var = tk.BooleanVar(value=bool(opts["nongames"]))
+        self.arc_catver, self.arc_dat = opts["catver"] or "", opts["dat"] or ""
+        self.arc_info, self.arc_loading = ArcadeInfo(), False
+        self.arcade_row = ttk.Frame(bottom, style="Card.TFrame")
+        top = ttk.Frame(self.arcade_row, style="Card.TFrame")
+        top.pack(fill="x")
+        ttk.Label(top, text="Arcade", style="Card.TLabel").pack(side="left")
+        ttk.Checkbutton(top, text="Not-working games apart", variable=self.arc_working_var,
+                        style="Card.TCheckbutton").pack(side="left", padx=(8, 0))
+        ttk.Label(top, text="Category", style="Card.TLabel").pack(side="left", padx=(16, 6))
+        ttk.Combobox(top, textvariable=self.arc_category_var, values=ARC_CAT_OPTIONS,
+                     state="readonly", width=22).pack(side="left")
+        ttk.Checkbutton(top, text="Clones in a Clones subfolder", variable=self.arc_clones_var,
+                        style="Card.TCheckbutton").pack(side="left", padx=(16, 0))
+        ttk.Checkbutton(top, text="BIOS, devices, mahjong, gambling, quiz, mechanical "
+                        "in _Non-games", variable=self.arc_nongames_var,
+                        style="Card.TCheckbutton").pack(side="left", padx=(16, 0))
+        files = ttk.Frame(self.arcade_row, style="Card.TFrame")
+        files.pack(fill="x", pady=(6, 0))
+        ttk.Button(files, text="catver.ini...", command=lambda: self._pick_arcade_file("catver")
+                   ).pack(side="left")
+        ttk.Button(files, text="MAME / FBNeo DAT...",
+                   command=lambda: self._pick_arcade_file("dat")).pack(side="left", padx=(8, 0))
+        ttk.Button(files, text="Clear", command=self._clear_arcade_files
+                   ).pack(side="left", padx=(8, 0))
+        self.arc_status_var = tk.StringVar()
+        ttk.Label(files, textvariable=self.arc_status_var, style="CardMuted.TLabel"
+                  ).pack(side="left", padx=(16, 0))
+        for v in (self.arc_working_var, self.arc_category_var, self.arc_clones_var,
+                  self.arc_nongames_var):
+            v.trace_add("write", lambda *a: self._schedule_refresh())
+        self._load_arcade_files()
+
+    def _arcade_opts(self) -> dict:
+        return {"working": self.arc_working_var.get(), "category": self.arc_category_var.get(),
+                "clones": self.arc_clones_var.get(), "nongames": self.arc_nongames_var.get(),
+                "catver": self.arc_catver, "dat": self.arc_dat}
+
+    def _update_arcade_row(self):
+        show = (self.profile_var.get() == PROFILE_GENERIC
+                and any(r.system == ARCADE for r in getattr(self, "roms", [])))
+        if show and not self.arcade_row.winfo_manager():
+            self.arcade_row.pack(fill="x", pady=(8, 0), before=self.progress)
+        elif not show and self.arcade_row.winfo_manager():
+            self.arcade_row.pack_forget()
+
+    def _arcade_status_text(self, problems=()):
+        if self.arc_loading:
+            return "Reading the arcade files..."
+        info, bits = self.arc_info, []
+        if self.arc_catver:
+            bits.append(f"{Path(self.arc_catver).name}: {len(info.cats):,} categories")
+        if self.arc_dat:
+            clones = sum(1 for e in info.dat.values() if e.get("parent"))
+            bits.append(f"{Path(self.arc_dat).name}: {len(info.dat):,} sets, {clones:,} clones")
+        text = ("  |  ".join(bits) if bits else
+                "Pick catver.ini (categories) and a DAT (working status, clones, BIOS).")
+        if problems:
+            text += "  |  Problem: " + "; ".join(problems)
+        return text + ".  Arcade zips are never renamed or extracted."
+
+    def _load_arcade_files(self):
+        if not (self.arc_catver or self.arc_dat):
+            self.arc_info = ArcadeInfo()
+            self.arc_status_var.set(self._arcade_status_text())
+            return
+        self.arc_loading = True
+        self.arc_status_var.set(self._arcade_status_text())
+        catver, dat = self.arc_catver, self.arc_dat
+
+        def work():
+            try:
+                info, problems = load_arcade_info(catver, dat)
+            except Exception as e:
+                info, problems = ArcadeInfo(), [f"{e.__class__.__name__}: {e}"]
+            self.q.put(("arcade_loaded", catver, dat, info, problems))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _arcade_loaded(self, catver, dat, info, problems):
+        if (catver, dat) != (self.arc_catver, self.arc_dat):
+            return  # the user picked another file meanwhile; that load is on its way
+        self.arc_loading = False
+        self.arc_info = info
+        self.arc_status_var.set(self._arcade_status_text(problems))
+        if hasattr(self, "tree"):
+            self._schedule_refresh()
+
+    def _pick_arcade_file(self, kind):
+        if kind == "catver":
+            types = [("catver.ini / category.ini", "*.ini"), ("All files", "*.*")]
+            title = "Choose catver.ini (arcade categories)"
+        else:
+            types = [("DAT / listxml", "*.dat *.xml"), ("All files", "*.*")]
+            title = "Choose a MAME or FBNeo DAT (or mame -listxml output)"
+        f = filedialog.askopenfilename(title=title, filetypes=types)
+        if not f:
+            return
+        if kind == "catver":
+            self.arc_catver = f
+        else:
+            self.arc_dat = f
+        self._load_arcade_files()
+
+    def _clear_arcade_files(self):
+        self.arc_catver = self.arc_dat = ""
+        self._load_arcade_files()
+        if hasattr(self, "tree"):
+            self._schedule_refresh()
 
     def _update_dst_label(self):
         if self.inplace_var.get():
@@ -5844,7 +6262,8 @@ class App(tk.Tk):
         return Planner(self.profile_var.get(), self.structure_var.get(), self.dup_var.get(),
                        self._card_info(), self.roms, game_folders=self.pergame_var.get(),
                        extract=self.extract_var.get(), by_maker=self.maker_var.get(),
-                       rename_pkg=self.pkgname_var.get(), rename=self.rename_var.get())
+                       rename_pkg=self.pkgname_var.get(), rename=self.rename_var.get(),
+                       arcade=(self.arc_info, self._arcade_opts()) if not self.arc_loading else None)
 
     def check_card(self):
         prof = self.profile_var.get()
@@ -6545,6 +6964,11 @@ class App(tk.Tk):
             msg += f"\n{unknown} with an unknown system will go to '_Unknown'."
         if skipped:
             msg += f"\n{skipped} will be skipped (duplicates, unknown or unsupported)."
+        if planner.arcade and prof == PROFILE_GENERIC and any(
+                r.system == ARCADE for r, *_ in plan):
+            msg += ("\n\nArcade sets keep their zip names. MAME and FBNeo only look in their "
+                    "ROM folders: add the new subfolders to MAME's rompath, and keep BIOS and "
+                    "parent zips where a split / merged set can find them.")
         if prof != PROFILE_GENERIC:
             warned = sum(1 for r, *_ in plan if planner.warning(r))
             if warned:
@@ -7575,6 +7999,8 @@ class App(tk.Tk):
                 self._show_text("Games without a cover", missing_report(missing))
         elif kind == "nsz_done":
             self._nsz_done(*msg[1:])
+        elif kind == "arcade_loaded":
+            self._arcade_loaded(*msg[1:])
         elif kind == "nca_progress":
             _, i, total, name, pct = msg
             self.progress.config(mode="determinate", maximum=max(total, 1) * 100,
@@ -7638,6 +8064,8 @@ class App(tk.Tk):
                "tab": self.cfg.get("tab", TAB_ALL), "theme": self.theme}
         if "nsz" in self.cfg:
             cfg["nsz"] = self.cfg["nsz"]
+        if hasattr(self, "arc_working_var"):
+            cfg["arcade"] = self._arcade_opts()
         if self.cfg.get("nxfv"):
             cfg["nxfv"] = self.cfg["nxfv"]
         try:
