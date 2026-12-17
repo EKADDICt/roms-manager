@@ -4390,7 +4390,7 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
     "system": ("System", 150, False, "w"),
     "region": ("Region", 90, False, "w"),
     "size": ("Size", 80, False, "e"),
-    "dest": ("Will go to", 260, True, "w"),
+    "dest": ("Output", 260, True, "w"),
     "status": ("Status", 230, False, "w"),
 }
 
