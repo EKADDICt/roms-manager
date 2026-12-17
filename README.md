@@ -16,6 +16,7 @@ produced by GitHub Actions.
 - [Run from source](#run-from-source)
 - [What it does](#what-it-does)
 - [Nintendo Switch](#nintendo-switch)
+- [Arcade (MAME / FBNeo)](#arcade-mame--fbneo)
 - [PlayStation packages](#playstation-packages)
 - [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
 - [Game covers](#game-covers)
@@ -186,6 +187,36 @@ download yourself (it needs the .NET 8 Desktop Runtime).
 - On macOS / Linux it is started through `wine` (untested).
 - At most 8 windows are opened per click.
 
+## Arcade (MAME / FBNeo)
+Arcade zips (found in folders named `arcade`, `mame`, `fbneo`...) can be sorted with
+**Generic folders**. An **Arcade** row appears under the options when the list has arcade sets.
+It reads two files you choose (they are not bundled):
+- **catver.ini** (or progettosnaps' `category.ini`): each game's category.
+- **A MAME or FBNeo DAT**: a Logiqx XML DAT, a ClrMamePro DAT, or MAME's own `mame -listxml`
+  output. It gives the working status, parent / clone links, BIOS and devices. Big files are
+  read once and cached in `~/.rom_organizer_arcade.json`.
+
+Each option is a toggle (defaults in brackets):
+- **Not-working games apart** [on]: sets the DAT marks `preliminary`, or with unemulated
+  protection, go to `_Not working`. `imperfect` counts as working, as in MAME. Sets the DAT
+  doesn't list stay with the games.
+- **Category** [Main category]: `Fighter`, `Shooter`, `Maze`... or `Fighter/Versus` with
+  subcategories. "Mature" marks are dropped. Sets catver.ini doesn't list go to `_Uncategorized`.
+- **Clones in a Clones subfolder** [on]: a clone goes to `<its parent's category>/Clones`.
+  A clone whose parent isn't in the list stays with the games.
+- **BIOS, devices, mahjong, gambling, quiz, mechanical in _Non-games** [on]:
+  `_Non-games/BIOS`, `/Devices`, `/Mahjong`, `/Gambling`, `/Quiz`, `/Mechanical`.
+
+Example: `Arcade/Fighter/sf2.zip`, `Arcade/Fighter/Clones/sf2ce.zip`,
+`Arcade/_Not working/Platform/x.zip`, `Arcade/_Non-games/BIOS/neogeo.zip`.
+
+Arcade zips are **never renamed or extracted**, whatever the rename and extract options say:
+the emulator finds a game by its zip name. **MAME and FBNeo only look in their ROM folders**, so
+add the new folders to MAME's `rompath`, and keep BIOS and parent zips where split or merged sets
+can find them (non-merged sets are the easiest to sort).
+
+---
+
 ## PlayStation packages
 PS4, PS5, PS3, PSP and PS Vita `.pkg` files are identified by their header (`\x7FCNT`,
 `\x7FFIH`, `\x7FPKG`), not by their extension. Only the parts stored in the clear are read;
@@ -265,6 +296,7 @@ the app.**
 |---|---|
 | `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, PS5Upload address and path, online covers on/off |
 | `~/.rom_organizer_undo.json` | The last organize, for **Undo last** |
+| `~/.rom_organizer_arcade.json` | catver.ini and DAT contents already read, so a big listxml is parsed once |
 | `~/.rom_organizer_covers/` | Saved covers (PNG, at most 512 px), `index.json` (where each cover came from, recent misses), `lists/` (libretro name lists, kept 30 days) |
 
 `~` is your user folder (`C:\Users\<you>` on Windows). Delete the covers folder to clear the cache.
@@ -363,6 +395,9 @@ app and runs `tests/smoke_exe.py` on the result.
   - The SC64 folder names `N64`, `NES`, `ChannelF` and `64DD` are this app's choice; `GBC`,
     `snes_rom` and `smsPlus64` are the stock names.
   - The stock SD2SNES save location is unverified, so only saves next to the ROM are moved.
+- **Arcade sorting.** Tested on small hand-written catver.ini, listxml, Logiqx and ClrMamePro
+  samples, not on a full MAME or FBNeo release. The non-game folders follow current catver.ini
+  category names; older or other category files may name them differently.
 - **Other.**
   - PC Engine CD detection reads the first 4 files a `.cue` lists.
   - `.rar` extraction is untested.
