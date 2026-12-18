@@ -40,5 +40,7 @@ ck("counts", (c["All"], c["Nintendo"], c["Sony"], c["Other"], c[A], c["Sega"])
 ck("in_tab agrees with tab_counts", all(
    sum(ro.in_tab(s, t) for s in ["Super Nintendo", "Nintendo Switch", "Sony PSP", "Vectrex",
                                  "Unknown"]) == c[t] for t in ro.TABS))
+ck("NSP/XCI tools only on the Nintendo tab",
+   [t for t in ro.TABS if ro.switch_tools_on(t)] == ["Nintendo"])
 print("FAILURES:", f)
 sys.exit(1 if f else 0)

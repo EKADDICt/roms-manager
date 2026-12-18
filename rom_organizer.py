@@ -357,6 +357,14 @@ ANALOGUE_SYSTEMS = (set(POCKET_PLATFORMS) | {"TurboGrafx-16", "TurboGrafx-CD"}
 # PS4 games a PS5 can install. (v0.6 had them on a separate "PS5" tab.)
 TAB_ALL, TAB_ANALOGUE, TAB_OTHER = "All", "Analogue", "Other"
 TAB_PS5_TOOLS = "Sony"
+TAB_SWITCH_TOOLS = "Nintendo"  # the only tab with the NSP/XCI tools (nsz, NxFileViewer, NCA check)
+
+
+def switch_tools_on(tab):
+    """True on the tab that shows the NSP/XCI (Switch) buttons and right-click entries."""
+    return tab == TAB_SWITCH_TOOLS
+
+
 TAB_PS5_SYSTEMS = ("Sony PlayStation 5", "Sony PlayStation 4")
 MAKER_TABS = ["Nintendo", "Sony", "Sega", "Atari", "NEC", "SNK", "Commodore", "Arcade"]
 TABS = [TAB_ALL, "Nintendo", "Sony", "Sega", TAB_ANALOGUE, "Atari", "NEC", "SNK",
@@ -5578,30 +5586,7 @@ class App(tk.Tk):
         self._build_cover_panel(cov)
 
         self.menu = tk.Menu(self, tearoff=0)
-        self.menu.add_command(label="Assign system...", command=self.assign_system)
-        self.menu.add_command(label="Show in folder", command=self.show_in_folder)
-        self.menu.add_command(label="Switch: view contents (NxFileViewer)",
-                              command=self.view_switch_contents)
-        self.menu.add_separator()
-        for act, text in (("compress", "Switch: compress to NSZ / XCZ"),
-                          ("decompress", "Switch: decompress to NSP / XCI"),
-                          ("verify", "Switch: verify"), ("info", "Switch: show info")):
-            self.menu.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
-        self.menu.add_command(label="Switch: check NCA integrity / sort...",
-                              command=self.open_nca_check)
-        self.menu.add_separator()
-        self.menu.add_command(label="PS5: send to PS5 (PS5Upload)...", command=self.open_ps5upload)
-        self.menu.add_command(label="PS4 / PS5: exploit host (jailbreak)...",
-                              command=self.open_exploit_host)
-        self.menu.add_command(label="PS4 / PS5: download exploit host",
-                              command=self.open_exploit_download)
-        self.menu.add_separator()
-        self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
-        self.menu.add_command(label="Find cover", command=self.find_cover_now)
-        self.menu.add_command(label="Search cover...", command=self.search_cover)
-        self.menu.add_command(label="Remove cover", command=self.remove_cover)
-        self.menu.add_separator()
-        self.menu.add_command(label="Remove from list", command=self.remove_selected)
+        self._fill_row_menu(TAB_SWITCH_TOOLS)
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(ev, self._on_right_click)
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
@@ -6666,9 +6651,7 @@ class App(tk.Tk):
             return
         if name not in TABS:
             return
-        for b in self._switch_btns:  # Switch tools only where Switch games can be listed
-            b.state(["!disabled"] if name in (TAB_ALL, "Nintendo") else ["disabled"])
-        self._show_ps5_tools(name == TAB_PS5_TOOLS)
+        self._show_tab_tools(name)
         if name == self.tab and getattr(self, "_tabs_ready", False):
             return
         self._tabs_ready = True
@@ -6680,24 +6663,27 @@ class App(tk.Tk):
         self._update_sidebar(tabs=False)
         self.refresh()
 
-    def _show_ps5_tools(self, on):
-        """The Sony tab swaps the (unused there) Switch buttons for the PS5 tools:
-        Send to PS5 (PS5Upload) and the Exploit Host (jailbreak the console)."""
-        if on == bool(self.ps5u_btn.winfo_manager()):
-            return
-        if on:
-            for b in self._switch_btns:
-                b.pack_forget()
-            self.ps5u_btn.pack(side="left", padx=(16, 0))
-            self.exploit_btn.pack(side="left", padx=(8, 0))
-            self.exploit_dl_btn.pack(side="left", padx=(16, 0))
-        else:
-            self.ps5u_btn.pack_forget()
-            self.exploit_btn.pack_forget()
-            self.exploit_dl_btn.pack_forget()
-            self.compress_btn.pack(side="left", padx=(16, 0))
-            self.nsz_btn.pack(side="left", padx=(8, 0))
-            self.nca_btn.pack(side="right", padx=(0, 16))
+    def _show_tab_tools(self, name):
+        """Maker-specific buttons: the NSP/XCI (Switch) tools only on the Nintendo tab, the
+        PS5 tools (Send to PS5, Exploit Host) only on the Sony tab. Other tabs show neither."""
+        want_sw, want_ps = switch_tools_on(name), name == TAB_PS5_TOOLS
+        if want_sw != bool(self.compress_btn.winfo_manager()):
+            if want_sw:
+                self.compress_btn.pack(side="left", padx=(16, 0))
+                self.nsz_btn.pack(side="left", padx=(8, 0))
+                self.nca_btn.pack(side="right", padx=(0, 16))
+            else:
+                for b in self._switch_btns:
+                    b.pack_forget()
+        if want_ps != bool(self.ps5u_btn.winfo_manager()):
+            if want_ps:
+                self.ps5u_btn.pack(side="left", padx=(16, 0))
+                self.exploit_btn.pack(side="left", padx=(8, 0))
+                self.exploit_dl_btn.pack(side="left", padx=(16, 0))
+            else:
+                self.ps5u_btn.pack_forget()
+                self.exploit_btn.pack_forget()
+                self.exploit_dl_btn.pack_forget()
 
     def _update_sidebar(self, tabs=True):
         self._update_ps_row()
@@ -6742,12 +6728,44 @@ class App(tk.Tk):
             self.system_filter = new
             self.refresh()
 
+    def _fill_row_menu(self, tab):
+        """(Re)build the right-click menu. The NSP/XCI (Switch) entries only show on the
+        Nintendo tab, like the Switch buttons."""
+        m = self.menu
+        m.delete(0, "end")
+        m.add_command(label="Assign system...", command=self.assign_system)
+        m.add_command(label="Show in folder", command=self.show_in_folder)
+        if switch_tools_on(tab):
+            m.add_command(label="Switch: view contents (NxFileViewer)",
+                          command=self.view_switch_contents)
+            m.add_separator()
+            for act, text in (("compress", "Switch: compress to NSZ / XCZ"),
+                              ("decompress", "Switch: decompress to NSP / XCI"),
+                              ("verify", "Switch: verify"), ("info", "Switch: show info")):
+                m.add_command(label=text, command=lambda a=act: self.open_switch_tools(a))
+            m.add_command(label="Switch: check NCA integrity / sort...",
+                          command=self.open_nca_check)
+        m.add_separator()
+        m.add_command(label="PS5: send to PS5 (PS5Upload)...", command=self.open_ps5upload)
+        m.add_command(label="PS4 / PS5: exploit host (jailbreak)...",
+                      command=self.open_exploit_host)
+        m.add_command(label="PS4 / PS5: download exploit host",
+                      command=self.open_exploit_download)
+        m.add_separator()
+        m.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
+        m.add_command(label="Find cover", command=self.find_cover_now)
+        m.add_command(label="Search cover...", command=self.search_cover)
+        m.add_command(label="Remove cover", command=self.remove_cover)
+        m.add_separator()
+        m.add_command(label="Remove from list", command=self.remove_selected)
+
     def _on_right_click(self, e):
         iid = self.tree.identify_row(e.y)
         if not iid:
             return
         if iid not in self.tree.selection():
             self.tree.selection_set(iid)
+        self._fill_row_menu(self.tab)
         try:
             self.menu.tk_popup(e.x_root, e.y_root)
         finally:
