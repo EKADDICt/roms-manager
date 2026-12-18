@@ -140,6 +140,10 @@ left where they are, and the Organize confirmation says how many are hidden.
 ---
 
 ## Nintendo Switch
+The NSP/XCI tools below (the **Compress NSP/XCI**, **Switch NSZ...** and **Check NCAs...**
+buttons, and the **Switch: ...** right-click entries) show only on the **Nintendo** tab.
+The same windows stay in the Settings menu (top right) on every tab.
+
 **Compress / decompress / verify / info (via nsz).**
 - **Compress NSP/XCI** (above the list) compresses in one click with your saved settings. The
   first time, it opens the settings.
