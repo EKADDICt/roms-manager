@@ -3600,6 +3600,9 @@ def ps5u_queue_report(items) -> str:
 # start the user's own exe with the command-line options it documents, so the
 # user's own tool does the hosting and roms-manager touches none of its code.
 EXPLOIT_HOST_URL = "https://github.com/soniciso1/poopicker"
+# Where the exe is downloaded: the project's newest GitHub release
+# (GitHub falls back to the releases list if there is no "latest" one).
+EXPLOIT_HOST_DOWNLOAD_URL = EXPLOIT_HOST_URL + "/releases/latest"
 # exe base names we recognise (ps-exploit-host-full.exe is the packed full build)
 EXPLOIT_HOST_NAMES = ("ps-exploit-host-full", "ps-exploit-host", "poopicker-host",
                       "exploit-host")
@@ -5290,6 +5293,9 @@ class App(tk.Tk):
         s.configure("Title.TLabel", background=BG, foreground=TEXT, font=(title_font, 20, "bold"))
         s.configure("Muted.TLabel", background=BG, foreground=MUTED)
         s.configure("CardMuted.TLabel", background=PANEL, foreground=MUTED)
+        s.configure("CardLink.TLabel", background=PANEL, foreground=ACCENT,
+                    font=(FONT, 10, "underline"))
+        s.configure("Link.TLabel", background=BG, foreground=ACCENT, font=(FONT, 10, "underline"))
         s.configure("Section.TLabel", background=PANEL, foreground=TEXT,
                     font=(title_font, 10, "bold"))
         for w in ("Checkbutton", "Radiobutton"):
@@ -5542,6 +5548,11 @@ class App(tk.Tk):
         # Sony tab: exploit host (soniciso1/poopicker) jailbreaks the PS4 / PS5 itself.
         self.exploit_btn = ttk.Button(bar, text="Exploit Host...",
                                       command=self.open_exploit_host)
+        # ...and a link to where that exploit host is downloaded (on the filter row,
+        # which has room to spare; the button row is full on a normal-size window).
+        self.exploit_dl_btn = ttk.Label(fbar, text="Download PS5 exploit host",
+                                        style="CardLink.TLabel", cursor="hand2")
+        self.exploit_dl_btn.bind("<Button-1>", lambda e: self.open_exploit_download())
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -5582,6 +5593,8 @@ class App(tk.Tk):
         self.menu.add_command(label="PS5: send to PS5 (PS5Upload)...", command=self.open_ps5upload)
         self.menu.add_command(label="PS4 / PS5: exploit host (jailbreak)...",
                               command=self.open_exploit_host)
+        self.menu.add_command(label="PS4 / PS5: download exploit host",
+                              command=self.open_exploit_download)
         self.menu.add_separator()
         self.menu.add_command(label="Set cover from image file...", command=self.set_cover_from_file)
         self.menu.add_command(label="Find cover", command=self.find_cover_now)
@@ -5743,6 +5756,8 @@ class App(tk.Tk):
         m.add_command(label="PS5Upload (send to PS5)...", command=self.open_ps5upload)
         m.add_command(label="PS4 / PS5 exploit host (jailbreak)...",
                       command=self.open_exploit_host)
+        m.add_command(label="Download PS4 / PS5 exploit host",
+                      command=self.open_exploit_download)
         m.add_separator()
         m.add_command(label=f"About {APP_NAME}", command=self.show_about)
 
@@ -6675,9 +6690,11 @@ class App(tk.Tk):
                 b.pack_forget()
             self.ps5u_btn.pack(side="left", padx=(16, 0))
             self.exploit_btn.pack(side="left", padx=(8, 0))
+            self.exploit_dl_btn.pack(side="left", padx=(16, 0))
         else:
             self.ps5u_btn.pack_forget()
             self.exploit_btn.pack_forget()
+            self.exploit_dl_btn.pack_forget()
             self.compress_btn.pack(side="left", padx=(16, 0))
             self.nsz_btn.pack(side="left", padx=(8, 0))
             self.nca_btn.pack(side="right", padx=(0, 16))
@@ -7467,8 +7484,8 @@ class App(tk.Tk):
             if messagebox.askyesno(APP_NAME, "The exploit host wasn't found.\n\nIt's "
                                    "ps-exploit-host-full.exe, the offline PS4 / PS5 exploit "
                                    "host by soniciso1 (github.com/soniciso1/poopicker). Open "
-                                   "its page to download it?"):
-                webbrowser.open(EXPLOIT_HOST_URL)
+                                   "its download page?"):
+                webbrowser.open(EXPLOIT_HOST_DOWNLOAD_URL)
             return None
         try:
             subprocess.Popen(exploit_host_cmd(exe, opts), cwd=str(Path(exe).parent))
@@ -7476,6 +7493,10 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f"Couldn't start the exploit host:\n{e}")
             return None
         return exe
+
+    def open_exploit_download(self):
+        """Open the exploit host's download page (its GitHub releases) in the browser."""
+        webbrowser.open(EXPLOIT_HOST_DOWNLOAD_URL)
 
     def open_exploit_host(self):
         """Launch the user's own PS4 / PS5 exploit host (soniciso1/poopicker)."""
@@ -7489,7 +7510,9 @@ class App(tk.Tk):
         frm = ttk.Frame(dlg, padding=18)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
-        ttk.Label(frm, text="The exploit host (ps-exploit-host-full.exe, "
+        intro = ttk.Frame(frm)
+        intro.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 12))
+        ttk.Label(intro, text="The exploit host (ps-exploit-host-full.exe, "
                   "github.com/soniciso1/poopicker) jailbreaks a PS4 / PS5 you own. It runs an "
                   "offline DNS + HTTP/HTTPS server on this PC with the exploit sites built in, "
                   "and blocks firmware-update hosts so an update can't wipe the jailbreak. "
@@ -7498,8 +7521,11 @@ class App(tk.Tk):
                   "ports 53/80/443), set the console's DNS - primary and secondary - to this "
                   "PC's IP, then open the console's User's Guide. Pick the chain for your "
                   "firmware (e.g. poopsploit on PS5 FW 12.00 and below, p2jb above).",
-                  style="Muted.TLabel", wraplength=560, justify="left").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+                  style="Muted.TLabel", wraplength=560, justify="left").pack(anchor="w")
+        dl_link = ttk.Label(intro, text="Download the exploit host: " + EXPLOIT_HOST_DOWNLOAD_URL,
+                            style="Link.TLabel", cursor="hand2")
+        dl_link.pack(anchor="w", pady=(6, 0))
+        dl_link.bind("<Button-1>", lambda e: self.open_exploit_download())
 
         app_var = tk.StringVar(value=opts["app"] or find_exploit_host() or "")
         ip_var = tk.StringVar(value=opts["ip"])
@@ -7595,8 +7621,8 @@ class App(tk.Tk):
 
         btns = ttk.Frame(frm)
         btns.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(14, 0))
-        ttk.Button(btns, text="Download page",
-                   command=lambda: webbrowser.open(EXPLOIT_HOST_URL)).pack(side="left")
+        ttk.Button(btns, text="Download",
+                   command=self.open_exploit_download).pack(side="left")
         ttk.Button(btns, text="Close", command=close).pack(side="right")
         ttk.Button(btns, text="Start exploit host", style="Accent.TButton",
                    command=launch).pack(side="right", padx=(0, 8))
