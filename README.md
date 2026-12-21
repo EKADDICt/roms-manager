@@ -334,9 +334,11 @@ extensions (`.zip`, `.7z`, `.iso`, `.bin`, `.chd` ...) are sorted by header, tag
 
 SNES files can be `.sfc`, `.smc`, `.swc`, `.fig`, `.bs` or `.mgd` (Multi Game Doctor 2 dumps). An
 `.mgd` file has no copier header; HiROM games in it are stored interleaved (each 64 KB bank's two
-halves swapped), which emulators undo but the SD2SNES / FXPAK Pro, Super Nt and SC64 don't. Those
-profiles flag an interleaved game ("convert to a plain .sfc first", for example with uCON64) and
-an `.mgd` that only needs renaming to `.sfc`.
+halves swapped), which emulators undo but flash carts and FPGA consoles don't. So when you copy or
+move SNES games to a device card (SD2SNES / FXPAK Pro, Super Nt, SC64, Pocket), an interleaved
+game is written as a plain `.sfc` (any copier header dropped) and a plain `.mgd` is renamed to
+`.sfc`. The confirmation says how many, and Undo restores the original files byte for byte. The
+Generic profile keeps files as they are.
 
 ---
 
@@ -419,9 +421,9 @@ app and runs `tests/smoke_exe.py` on the result.
   - The SC64 folder names `N64`, `NES`, `ChannelF` and `64DD` are this app's choice; `GBC`,
     `snes_rom` and `smsPlus64` are the stock names.
   - The stock SD2SNES save location is unverified, so only saves next to the ROM are moved.
-  - Interleaved `.mgd` detection follows uCON64's rule (a valid header in the LoROM spot with a
-    HiROM map byte) and was tested on synthetic files, not real Multi Game Doctor dumps. Whether
-    the Super Nt jailbreak menu lists `.mgd` files is unverified, so it suggests renaming them.
+  - Interleaved `.mgd` detection and conversion follow uCON64 (a valid header in the LoROM spot
+    with a HiROM map byte; its 24 Mbit and Extended HiROM block orders) and were tested on
+    synthetic files, not real Multi Game Doctor dumps.
   - Atmosphere has no standard games folder; `/Games` is this app's choice. The card's file
     system (for the FAT32 4 GB warning) is read on Windows and Linux only.
 - **Arcade sorting.** Tested on small hand-written catver.ini, listxml, Logiqx and ClrMamePro

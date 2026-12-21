@@ -991,6 +991,61 @@ def snes_layout(path: Path) -> str:
     return "interleaved" if snes_interleaved(head, size) else ""
 
 
+_MBIT = 0x20000  # 1 Mbit in bytes
+
+
+def snes_can_deinterleave(size: int) -> bool:
+    """Sizes the Game Doctor / MGD interleave schemes cover (whole 64 KB banks, <= 16 MB)."""
+    data = size - (512 if size % 1024 == 512 else 0)
+    return 0 < data <= 16 * 1024 * 1024 and data % 0x10000 == 0
+
+
+def _snes_deinterleave_map(size: int) -> list:
+    """For each 32 KB block of the plain ROM, the 32 KB block of the interleaved file
+    it comes from. Same schemes as uCON64's snes_deinterleave() for files without a
+    copier header: 24 Mbit and Extended HiROM (> 32 Mbit) have their own orders."""
+    n = size >> 16  # 64 KB banks
+    blocks = [0] * (n * 2)
+    if size == 24 * _MBIT:
+        for i in range(n):
+            blocks[i * 2] = i + (16 if i < (16 * _MBIT >> 16) else 4) * (_MBIT >> 15)
+            blocks[i * 2 + 1] = i
+    elif size > 32 * _MBIT:
+        size2 = size - 32 * _MBIT  # the second ROM chip
+        j = 32 * _MBIT >> 16
+        for i in range(j):
+            blocks[i * 2] = i + j + (size2 >> 15)
+            blocks[i * 2 + 1] = i + (size2 >> 15)
+        j2 = size2 >> 16
+        for i in range(j, j + j2):
+            blocks[i * 2] = i + j2 - j
+            blocks[i * 2 + 1] = i - j
+    else:
+        for i in range(n):
+            blocks[i * 2] = i + n
+            blocks[i * 2 + 1] = i
+    return blocks
+
+
+def snes_deinterleave(data: bytes) -> bytes:
+    """Plain (.sfc) ROM from an MGD / Game Doctor interleaved HiROM file. A 512-byte
+    copier header, if any, is dropped."""
+    if len(data) % 1024 == 512:
+        data = data[512:]
+    if not snes_can_deinterleave(len(data)):
+        raise ValueError("size isn't a whole number of 64 KB banks")
+    return b"".join(data[b * 0x8000:(b + 1) * 0x8000]
+                    for b in _snes_deinterleave_map(len(data)))
+
+
+def snes_reinterleave(plain: bytes) -> bytes:
+    """Undo snes_deinterleave (same size, no copier header)."""
+    out = bytearray(len(plain))
+    for k, b in enumerate(_snes_deinterleave_map(len(plain))):
+        out[b * 0x8000:(b + 1) * 0x8000] = plain[k * 0x8000:(k + 1) * 0x8000]
+    return bytes(out)
+
+
 def sniff_bytes(head: bytes, size: int, ext: str):
     """Identify a cartridge-style ROM from its header -> ([systems], note) or None."""
     n = len(head)
@@ -2260,6 +2315,19 @@ def renamed_file(rom, pattern: str) -> str:
     return stem + rom.path.suffix.lower()
 
 
+class _PlainSnes:
+    """A Rom as it will be once written to the card as a plain .sfc (for warnings)."""
+
+    def __init__(self, rom):
+        self._rom = rom
+        self.hdr = ""
+        self.size = rom.size - (512 if rom.size % 1024 == 512 else 0) \
+            if rom.hdr == "interleaved" else rom.size
+
+    def __getattr__(self, k):
+        return getattr(self._rom, k)
+
+
 class Planner:
     """Decides where every ROM goes for the chosen device profile."""
 
@@ -2361,8 +2429,26 @@ class Planner:
             return letter_of(sort_name(rom))
         return None
 
+    def snes_fix(self, rom) -> str:
+        """What a device card needs done to a SNES file on the way:
+        'deinterleave' (MGD / Game Doctor HiROM -> plain .sfc), 'rename' (.mgd -> .sfc)
+        or ''. The Generic profile (emulators) keeps files as they are."""
+        if self.profile == PROFILE_GENERIC or rom.system != "Super Nintendo" or rom.companions:
+            return ""
+        if rom.hdr == "interleaved" and snes_can_deinterleave(rom.size):
+            return "deinterleave"
+        if rom.path.suffix.lower() == ".mgd" and rom.hdr != "interleaved":
+            return "rename"
+        return ""
+
     def file_name(self, rom):
         """Name the file gets at its destination."""
+        name = self._file_name(rom)
+        if self.snes_fix(rom):
+            name = str(Path(name).with_suffix(".sfc"))
+        return name
+
+    def _file_name(self, rom):
         if rom.system == ARCADE:
             return rom.path.name  # MAME / FBNeo find a set by its zip name: never rename
         if self.rename != RENAME_KEEP:
@@ -2450,7 +2536,7 @@ class Planner:
         if system == "Nintendo NES" and rom.hdr == "bad":
             return "No iNES header (Neon64 needs one)"
         if system == "Super Nintendo" and rom.hdr == "interleaved":
-            return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
+            return "Interleaved HiROM (MGD layout) of an odd size - convert it with uCON64"
         exts = SC64_EXTS.get(system)
         if exts and ext not in exts:
             return "Menu expects " + "/".join(sorted(exts))
@@ -2481,7 +2567,7 @@ class Planner:
             return "Extract first - the cart reads loose ROM files"
         if rom.system == "Super Nintendo":
             if rom.hdr == "interleaved":
-                return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
+                return "Interleaved HiROM (MGD layout) of an odd size - convert it with uCON64"
             if ext not in SD2SNES_EXTS:
                 return "Unusual extension - rename to .sfc"
             if rom.size > 16 * 1024 * 1024:
@@ -2502,6 +2588,8 @@ class Planner:
         ext = rom.path.suffix.lower()
         if self.extract and ext in ARCHIVE_EXT:
             return ""
+        if self.snes_fix(rom):  # written as a plain .sfc on the way (see snes_fix)
+            ext, rom = ".sfc", _PlainSnes(rom)
         if self.profile == PROFILE_DUO:
             return self._duo_warning(rom, ext)
         if self.profile == PROFILE_SD2SNES:
@@ -2522,11 +2610,9 @@ class Planner:
                 if exts and ext not in exts and not rom.companions:
                     return f"Core doesn't list {ext}"
             return ""
-        if self.profile == PROFILE_SUPERNT and rom.system == "Super Nintendo":
-            if rom.hdr == "interleaved":
-                return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
-            if ext == ".mgd":
-                return "Rename to .sfc - the jailbreak menu may not list .mgd"
+        if self.profile == PROFILE_SUPERNT and rom.system == "Super Nintendo" \
+                and rom.hdr == "interleaved":
+            return "Interleaved HiROM (MGD layout) of an odd size - convert it with uCON64"
         if self.card.get("exists") and pid and pid not in self.card["dirs"]:
             return f"Folder '{pid}' will be created"
         if self.profile == PROFILE_NTMINI:
@@ -2798,12 +2884,30 @@ def sd2snes_sidecars(src: Path) -> list:
     return out
 
 
+def write_deinterleaved(src: Path, dst: Path, mode: str, log: list):
+    """Write an MGD / Game Doctor HiROM as a plain .sfc. On a move the original goes
+    away and Undo rebuilds it byte for byte (copier header included)."""
+    data = src.read_bytes()
+    plain = snes_deinterleave(data)
+    tmp = dst.with_name(dst.name + ".part")
+    tmp.write_bytes(plain)
+    os.replace(tmp, dst)
+    shutil.copystat(src, dst)
+    if mode == "move":
+        hdr = data[:512] if len(data) % 1024 == 512 else b""
+        log.append({"op": "unmgd", "src": str(src), "dst": str(dst), "hdr": hdr.hex()})
+        src.unlink()
+    else:
+        log.append({"op": "copy", "src": str(src), "dst": str(dst)})
+
+
 def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_saves, q,
                     protect_top=False, saves_dirs=False, extract=False, delete_archive=False,
                     cancel=None):
     log, errors, skipped, total, stopped = [], [], 0, len(plan), False
     for i, (rom, rel, *rest) in enumerate(plan, 1):
-        name = rest[0] if rest else rom.path.name  # (rom, rel[, new file name])
+        name = rest[0] if rest else rom.path.name  # (rom, rel[, new file name[, snes fix]])
+        fix = rest[1] if len(rest) > 1 else ""
         if cancel is not None and cancel.is_set():
             stopped = True  # finish cleanly: everything done so far stays undoable
             break
@@ -2834,11 +2938,14 @@ def organize_worker(plan, mode, dest_root: Path, source_root: Path, prune, move_
                 pairs = [(rom.path, unique_file(dst))]
             for src, dst in pairs:
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                if mode == "move":
+                if fix == "deinterleave":
+                    write_deinterleaved(src, dst, mode, log)
+                elif mode == "move":
                     shutil.move(str(src), str(dst))
                 else:
                     shutil.copy2(src, dst)
-                log.append({"op": mode, "src": str(src), "dst": str(dst)})
+                if fix != "deinterleave":
+                    log.append({"op": mode, "src": str(src), "dst": str(dst)})
                 if move_saves == "sd2snes" and not rom.companions:
                     for f in sd2snes_sidecars(src):
                         t = dst.parent / (dst.stem + f.name[len(src.stem):])
@@ -2884,6 +2991,13 @@ def undo_worker(data, q, cancel=None):
                 if e["op"] == "move":
                     src.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(dst), str(src))
+                elif e["op"] == "unmgd":  # moved + deinterleaved: rebuild the original
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    orig = bytes.fromhex(e.get("hdr", "")) + snes_reinterleave(dst.read_bytes())
+                    unique = unique_file(src)
+                    unique.write_bytes(orig)
+                    shutil.copystat(dst, unique)
+                    dst.unlink()
                 else:
                     dst.unlink()
                 try:
@@ -7018,7 +7132,7 @@ class App(tk.Tk):
             if rel is None:
                 skipped += 1
             else:
-                plan.append((r, rel, planner.file_name(r)))
+                plan.append((r, rel, planner.file_name(r), planner.snes_fix(r)))
         if not plan:
             messagebox.showinfo(APP_NAME, "Nothing to organize for this device and these options.")
             return
@@ -7075,6 +7189,13 @@ class App(tk.Tk):
             if mode == "move" and (dest == source_root or dest in source_root.parents):
                 msg += ("\n\nBack up your saves first - I couldn't verify how this firmware "
                         "keeps saves with moved ROMs.")
+        n_deint = sum(1 for p in plan if p[3] == "deinterleave")
+        n_ren = sum(1 for p in plan if p[3] == "rename")
+        if n_deint or n_ren:
+            parts = ([f"{n_deint:,} interleaved (MGD) SNES file(s) will be written as plain .sfc"]
+                     if n_deint else []) + \
+                    ([f"{n_ren:,} .mgd file(s) will be renamed to .sfc"] if n_ren else [])
+            msg += "\n\n" + "; ".join(parts) + "."
         n_arch = sum(1 for r, *_ in plan if r.path.suffix.lower() in ARCHIVE_EXT)
         if self.extract_var.get() and n_arch:
             msg += f"\n\n{n_arch:,} archive(s) will be extracted into their folders"
