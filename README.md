@@ -23,6 +23,7 @@ It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Window
 - [PlayStation packages](#playstation-packages)
 - [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
 - [PS4 / PS5 exploit host](#ps4--ps5-exploit-host)
+- [PS4 controller status](#ps4-controller-status)
 - [Game covers](#game-covers)
 - [Settings and files it creates](#settings-and-files-it-creates)
 - [Antivirus warnings and checksums](#antivirus-warnings-and-checksums)
@@ -51,13 +52,13 @@ It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Window
   NxFileViewer, and sort to a `/Games` folder on an Atmosphere SD card.
 - **PlayStation tools.** Read PS3 / PS4 / PS5 / PSP / Vita `.pkg` details, rename packages, send
   PS4 / PS5 packages to a jailbroken PS5 with PS5Upload, build a package from a game folder,
-  and launch a PS4 / PS5 exploit host.
+  launch a PS4 / PS5 exploit host, and see whether a PS4 controller is plugged in and its battery.
 - **Arcade sorting.** Sort MAME / FBNeo sets by category, working status, clones and non-games,
   using your own catver.ini and DAT.
 - **Game covers.** Your own image, one next to the ROM, the icon inside a Switch or PS4 / PS5
   file, or (if you turn it on) box art from libretro-thumbnails.
 - **Arcade Neon look**, with a **Settings** menu at the top right.
-- **Windows .exe** built by GitHub Actions, with nsz, 7-Zip support, Pillow and pycryptodome
+- **Windows .exe** built by GitHub Actions, with nsz, 7-Zip support, Pillow, pycryptodome and hidapi
   included.
 
 ## Supported consoles
@@ -198,6 +199,7 @@ python rom_organizer.py
 - Optional extras:
   - `pip install nsz` for the Switch tools and Switch icons (it also installs pycryptodome).
   - `pip install pillow` for JPG covers and cover resizing (PNG and GIF covers work without it).
+  - `pip install hidapi` for the PS4 controller status on the Sony tab.
   - `pip install py7zr`, or a 7-Zip install, for `.7z`. `.rar` needs 7-Zip or unrar.
 
 ---
@@ -439,6 +441,20 @@ PS5 jailbreak pages to the console's browser.
 - ROM Organizer only launches it with its documented options. None of its code is copied or
   bundled.
 
+## PS4 controller status
+The Sony tab shows whether a PS4 controller (DualShock 4, first or second model, or Sony's USB
+wireless adapter) is connected to this computer, and its battery, for example
+`PS4 controller: connected (USB), battery 70% - charging`.
+- **USB and Bluetooth.** Over Bluetooth the controller must already be paired in Windows.
+- **Battery** is shown in steps of 10%, as the controller reports it, with "charging" or "full"
+  while the cable is plugged in.
+- **Refresh.** It is checked when you open the Sony tab and every 10 seconds while it stays open.
+  Click the text to check right away.
+- **"in use by another program"** means another app (DS4Windows, Steam, a game) has the
+  controller open exclusively, so the battery can't be read.
+- It reads the controller's own status report through [hidapi](https://github.com/trezor/cython-hidapi)
+  and only reads: it never sends anything that changes the controller.
+
 ## Game covers
 Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
 1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
@@ -553,6 +569,9 @@ app and runs `tests/smoke_exe.py` on the result.
   public; Nintendo's public modulus is taken from hactool and Atmosphere, which agree). The AES-XTS and key
   derivation are cross-checked against nsz's own code. The PS5 / FIH package rules come from
   public documentation.
+- **PS4 controller status.** Not tested with a real controller. The battery and cable bits are
+  read where Linux's hid-sony driver reads them, and the tests use made-up USB and Bluetooth
+  reports. Bluetooth on Windows is the least certain part.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
@@ -602,6 +621,7 @@ is saved). Use it with games you own.
   downloaded on demand when you turn it on, and never redistributed.
 - The Windows build also bundles [py7zr](https://github.com/miurahr/py7zr) (LGPL-2.1+),
   [Pillow](https://python-pillow.org/) (MIT-CMU), [pycryptodome](https://www.pycryptodome.org/)
-  (BSD-2-Clause / Unlicense / MIT) and Python itself (PSF license), all unmodified.
+  (BSD-2-Clause / Unlicense / MIT), [hidapi](https://github.com/trezor/cython-hidapi) (used under
+  its BSD license option) and Python itself (PSF license), all unmodified.
 - This repository has no license file yet. Until one is added, all rights are reserved by the
   author.

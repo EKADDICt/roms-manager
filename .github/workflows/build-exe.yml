@@ -60,7 +60,7 @@ jobs:
           --collect-all nsz
           --collect-submodules enlighten --collect-submodules blessed --collect-submodules jinxed
           --collect-submodules py7zr
-          --hidden-import PIL.ImageTk --hidden-import PIL._tkinter_finder
+          --hidden-import PIL.ImageTk --hidden-import PIL._tkinter_finder --hidden-import hid
 
       - name: Smoke-test the .exe
         timeout-minutes: 10

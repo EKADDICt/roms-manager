@@ -5,3 +5,4 @@ nsz==5.0.0
 py7zr==1.1.4
 pillow==13.0.0
 pycryptodome==4.7.0
+hidapi==0.16.0

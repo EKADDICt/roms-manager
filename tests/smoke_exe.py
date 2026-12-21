@@ -4,7 +4,7 @@
 2. the bundled nsz starts its worker processes and reports missing keys (error 703)
    the way the app expects (JSON lines on stdout), with no keys on this machine
 3. a multiprocessing worker spawned by the windowed .exe can print without crashing
-4. Pillow is bundled and can read, shrink and show a cover (--selftest-covers)
+4. Pillow, pycryptodome and hidapi are bundled; Pillow can read, shrink and show a cover (--selftest-covers)
 5. the GUI starts and is still running after a few seconds (then it's closed)
 """
 import os, subprocess, sys, tempfile, time
