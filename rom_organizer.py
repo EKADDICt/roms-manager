@@ -58,6 +58,8 @@ What it does
     github.com/soniciso1/poopicker) - an offline DNS + HTTP/HTTPS host that
     serves the jailbreak sites to the console. It is a separate app you supply;
     roms-manager only starts it with its documented options, bundling no code.
+  * Sony tab: shows whether a PS4 controller (DualShock 4) is plugged in over
+    USB or paired over Bluetooth, and its battery %, read through hidapi.
 """
 from __future__ import annotations
 
@@ -5236,6 +5238,140 @@ def missing_report(missing: list) -> str:
     return "\n".join(lines)
 
 
+# ---- PS4 controller (DualShock 4) status ---------------------------------------------------
+# Is a DualShock 4 plugged in (USB) or paired (Bluetooth), and how full is its battery? Read
+# straight from the controller's HID input report through the `hidapi` package (module `hid`).
+# No hidapi, no controller, or a controller another program holds: a plain status, never a crash.
+SONY_VID = 0x054C
+DS4_PRODUCTS = {0x05C4: "DualShock 4", 0x09CC: "DualShock 4 (v2)",
+                0x0BA0: "DualShock 4 USB wireless adapter"}
+DS4_USB_REPORT, DS4_BT_REPORT = 0x01, 0x11
+DS4_USB_BATTERY, DS4_BT_BATTERY = 30, 32  # byte holding the battery level + cable bit
+DS4_REFRESH_MS = 10_000  # Sony tab: check again every 10 s
+
+
+@dataclass
+class DS4Status:
+    connected: bool = False
+    name: str = ""
+    connection: str = ""          # "USB" / "Bluetooth" / "" (unknown)
+    battery: int | None = None    # percent, None = unknown
+    charging: bool = False
+    full: bool = False
+    note: str = ""                # why the battery is unknown, or why nothing was found
+
+    def label(self) -> str:
+        if not self.connected:
+            return f"PS4 controller: {self.note or 'not connected'}"
+        via = f" ({self.connection})" if self.connection else ""
+        if self.battery is None:
+            return f"PS4 controller: connected{via}, battery unknown" + (
+                f" - {self.note}" if self.note else "")
+        state = " - full" if self.full else " - charging" if self.charging else ""
+        return f"PS4 controller: connected{via}, battery {self.battery}%{state}"
+
+
+def _hid():
+    try:
+        import hid  # the `hidapi` package
+        return hid if hasattr(hid, "enumerate") else None
+    except Exception:
+        return None
+
+
+def ds4_battery_from_report(report) -> tuple[str, int, bool, bool] | None:
+    """(connection, percent, charging, full) from one DS4 input report, report id first (as
+    hidapi hands it over): 0x01 = USB (64 bytes), 0x11 = Bluetooth full report (78 bytes).
+    The battery byte: low nibble = level, bit 4 = cable plugged in. On battery the level goes
+    0-9 (+1 => 10 steps), on cable 0-10, and 11 means charged (Linux hid-sony does the same).
+    None for a report without battery data (the short Bluetooth 0x01 report, a too-short read)."""
+    data = bytes(report or b"")
+    if len(data) >= 64 and data[0] == DS4_USB_REPORT:
+        conn, off = "USB", DS4_USB_BATTERY
+    elif len(data) >= DS4_BT_BATTERY + 1 and data[0] == DS4_BT_REPORT:
+        conn, off = "Bluetooth", DS4_BT_BATTERY
+    else:
+        return None
+    b = data[off]
+    cable, level = bool(b & 0x10), b & 0x0F
+    full = cable and level > 10
+    charging = cable and not full
+    if not cable:
+        level += 1
+    return conn, min(level, 10) * 10, charging, full
+
+
+def _ds4_devices(hid):
+    seen, out = set(), []
+    for pid in DS4_PRODUCTS:
+        try:
+            infos = hid.enumerate(SONY_VID, pid)
+        except Exception:
+            continue
+        for d in infos:
+            path = d.get("path")
+            if path and path not in seen:
+                seen.add(path)
+                out.append(d)
+    return out
+
+
+def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
+    """Look for a DualShock 4 and read its battery. `hid` is the hidapi module (or a stand-in
+    in the tests); by default the real one, or "support not installed" when it is missing.
+    Takes at most about reads * timeout_ms per controller: run it off the UI thread."""
+    hid = hid if hid is not None else _hid()
+    if hid is None:
+        return DS4Status(note="controller support (hidapi) not available")
+    devs = _ds4_devices(hid)
+    if not devs:
+        return DS4Status(note="not connected")
+    best = None
+    for info in devs:
+        pid = info.get("product_id", 0)
+        name = DS4_PRODUCTS.get(pid, "DualShock 4")
+        bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
+        conn = {1: "USB", 2: "Bluetooth"}.get(bus, "")
+        st = DS4Status(connected=True, name=name, connection=conn)
+        try:
+            dev = hid.device()
+            dev.open_path(info["path"])
+        except Exception:
+            st.note = "in use by another program"
+            best = best or st
+            continue
+        try:
+            if conn != "USB":
+                # Bluetooth: the pad sends short reports (no battery) until feature report
+                # 0x05 is read; afterwards it sends the full 0x11 report.
+                try:
+                    dev.get_feature_report(0x05, 41)
+                except Exception:
+                    pass
+            for _ in range(reads):
+                try:
+                    rep = dev.read(100, timeout_ms)
+                except TypeError:  # very old hidapi: read(n) only
+                    rep = dev.read(100)
+                got = ds4_battery_from_report(rep)
+                if got:
+                    st.connection, st.battery, st.charging, st.full = got
+                    break
+            else:
+                st.note = "no battery report"
+        except Exception as e:
+            st.note = f"read failed ({e.__class__.__name__})"
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+        if st.battery is not None:
+            return st
+        best = best or st
+    return best
+
+
 def run_selftest_covers() -> int:
     """`<exe> --selftest-covers`: Pillow is bundled and can read, shrink and show a cover
     (used by the build check). Exit 0 when it works."""
@@ -5263,6 +5399,10 @@ def run_selftest_covers() -> int:
         root.destroy()
         _aes()  # Switch icons: pycryptodome must be bundled too
         nca_header_signature_ok(bytes(0x400))  # NCA check: pycryptodome's RSA-PSS too
+        if _hid() is None:  # PS4 controller status: hidapi must be bundled
+            print("covers: hidapi (hid) missing")
+            return 1
+        ds4_status(reads=1, timeout_ms=50)  # no controller on the build machine: must not raise
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
@@ -5732,6 +5872,15 @@ class App(tk.Tk):
         self.exploit_dl_btn = ttk.Label(fbar, text="Download PS5 exploit host",
                                         style="CardLink.TLabel", cursor="hand2")
         self.exploit_dl_btn.bind("<Button-1>", lambda e: self.open_exploit_download())
+        # Sony tab: is a PS4 controller (DualShock 4) plugged in / paired, and its battery.
+        # Checked in the background every DS4_REFRESH_MS while the Sony tab is open; click it
+        # to check now.
+        self.ds4_var = tk.StringVar(value="PS4 controller: checking...")
+        self.ds4_lbl = ttk.Label(fbar, textvariable=self.ds4_var, style="CardMuted.TLabel",
+                                 cursor="hand2")
+        self.ds4_lbl.bind("<Button-1>", lambda e: self.refresh_ds4(force=True))
+        self._ds4_busy = False
+        self._ds4_job = None
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -6851,10 +7000,13 @@ class App(tk.Tk):
                 self.ps5u_btn.pack(side="left", padx=(16, 0))
                 self.exploit_btn.pack(side="left", padx=(8, 0))
                 self.exploit_dl_btn.pack(side="left", padx=(16, 0))
+                self.ds4_lbl.pack(side="left", padx=(16, 0))
+                self.refresh_ds4(force=True)
             else:
                 self.ps5u_btn.pack_forget()
                 self.exploit_btn.pack_forget()
                 self.exploit_dl_btn.pack_forget()
+                self.ds4_lbl.pack_forget()
 
     def _update_sidebar(self, tabs=True):
         self._side_user = False  # the re-selection below is the app's, not a click
@@ -7662,6 +7814,44 @@ class App(tk.Tk):
         threading.Thread(target=nca_sort_worker,
                          args=(plan, opts.get("mode", "move"), self.q, self.cancel),
                          daemon=True).start()
+
+    # ---- PS4 controller status (Sony tab) -------------------------------------------------
+    def refresh_ds4(self, force=False):
+        """Check the DualShock 4 in a worker thread (opening HID devices can take a moment) and
+        show the result; repeats every DS4_REFRESH_MS while the Sony tab is shown."""
+        if self._ds4_job is not None:
+            try:
+                self.after_cancel(self._ds4_job)
+            except Exception:
+                pass
+            self._ds4_job = None
+        if not self.ds4_lbl.winfo_manager():
+            return  # Sony tab closed: stop checking
+        if self._ds4_busy:
+            return
+        self._ds4_busy = True
+        if force and not self.ds4_var.get().startswith("PS4 controller: connected"):
+            self.ds4_var.set("PS4 controller: checking...")
+        box = []
+
+        def work():
+            try:
+                box.append(ds4_status())
+            except Exception as e:  # never let the check take the app down
+                box.append(DS4Status(note=f"check failed ({e.__class__.__name__})"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def wait():
+            if not box:
+                self.after(150, wait)
+                return
+            self._ds4_busy = False
+            self.ds4_var.set(box[0].label())
+            if self.ds4_lbl.winfo_manager():
+                self._ds4_job = self.after(DS4_REFRESH_MS, self.refresh_ds4)
+
+        self.after(150, wait)
 
     # ---- PS5Upload (Sony tab) ------------------------------------------------------------
     def _ps5u_opts(self) -> dict:
