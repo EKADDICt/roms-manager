@@ -1,4 +1,4 @@
-# Windows file properties of ROMsManager.exe (PyInstaller --version-file).
+# Windows file properties of NeonRomManager.exe (PyInstaller --version-file).
 # Keep filevers / prodvers and the strings below in step when releasing a new version.
 VSVersionInfo(
   ffi=FixedFileInfo(
@@ -15,12 +15,12 @@ VSVersionInfo(
     StringFileInfo([
       StringTable('040904B0', [
         StringStruct('CompanyName', 'EKADDICt'),
-        StringStruct('FileDescription', 'ROMs Manager - ROM organizer for flash carts and FPGA consoles'),
+        StringStruct('FileDescription', 'Neon Rom Manager - ROM manager for flash carts and FPGA consoles'),
         StringStruct('FileVersion', '0.6.5.0'),
-        StringStruct('InternalName', 'ROMsManager'),
+        StringStruct('InternalName', 'NeonRomManager'),
         StringStruct('LegalCopyright', 'EKADDICt'),
-        StringStruct('OriginalFilename', 'ROMsManager.exe'),
-        StringStruct('ProductName', 'ROMs Manager'),
+        StringStruct('OriginalFilename', 'NeonRomManager.exe'),
+        StringStruct('ProductName', 'Neon Rom Manager'),
         StringStruct('ProductVersion', '0.6.5.0'),
         StringStruct('Comments', 'Source: https://github.com/EKADDICt/roms-manager')
       ])

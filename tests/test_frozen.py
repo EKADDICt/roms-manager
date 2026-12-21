@@ -70,5 +70,15 @@ sys.stdout = saved[0]
 before = sys.stdout; ro.ensure_stdio()
 ck("ensure_stdio leaves real streams alone", sys.stdout is before)
 
+# app name and the Windows file properties stay in step
+vi = (Path(__file__).resolve().parent.parent / "assets" / "version_info.txt").read_text(encoding="utf-8")
+ck("APP_NAME is Neon Rom Manager", ro.APP_NAME == "Neon Rom Manager", ro.APP_NAME)
+ck("version_info: product name", f"'ProductName', '{ro.APP_NAME}'" in vi)
+ck("version_info: exe name", "'OriginalFilename', 'NeonRomManager.exe'" in vi)
+ck("version_info: version matches APP_VERSION",
+   f"'ProductVersion', '{ro.APP_VERSION}" in vi, ro.APP_VERSION)
+ck("settings keep their old file names (no lost config after the rename)",
+   ro.CONFIG_FILE.name == ".rom_organizer_config.json" and ro.UNDO_FILE.name == ".rom_organizer_undo.json"
+   and ro.COVERS_DIR.name == ".rom_organizer_covers")
 print("FAILURES:", f)
 sys.exit(1 if f else 0)

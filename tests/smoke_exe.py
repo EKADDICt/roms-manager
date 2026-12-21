@@ -1,4 +1,4 @@
-"""Smoke-test the built .exe: python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
+"""Smoke-test the built .exe: python tests/smoke_exe.py dist/NeonRomManager/NeonRomManager.exe
 
 1. the bundled nsz answers --help
 2. the bundled nsz starts its worker processes and reports missing keys (error 703)

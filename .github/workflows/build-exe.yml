@@ -30,7 +30,7 @@ jobs:
           python-version: "3.12"
 
       # PyInstaller is installed from source so its bootloader (the small launcher inside
-      # ROMsManager.exe) is compiled here instead of the prebuilt one shared by countless
+      # NeonRomManager.exe) is compiled here instead of the prebuilt one shared by countless
       # other programs; antivirus heuristics flag that shared one far more often.
       - name: Install build tools and bundled extras (pinned)
         env:
@@ -49,13 +49,13 @@ jobs:
           done
           exit $status
 
-      # --onedir (a folder with ROMsManager.exe + _internal\) instead of --onefile: a one-file
+      # --onedir (a folder with NeonRomManager.exe + _internal\) instead of --onefile: a one-file
       # exe unpacks itself to %TEMP% and runs from there, a pattern antivirus heuristics
       # associate with droppers. --noupx: packed executables are flagged too.
-      - name: Build ROMsManager (folder)
+      - name: Build NeonRomManager (folder)
         run: >
           pyinstaller rom_organizer.py --onedir --windowed --noconfirm --noupx
-          --name ROMsManager --icon assets/icon.ico
+          --name NeonRomManager --icon assets/icon.ico
           --version-file assets/version_info.txt
           --collect-all nsz
           --collect-submodules enlighten --collect-submodules blessed --collect-submodules jinxed
@@ -64,27 +64,27 @@ jobs:
 
       - name: Smoke-test the .exe
         timeout-minutes: 10
-        run: python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
+        run: python tests/smoke_exe.py dist/NeonRomManager/NeonRomManager.exe
 
       - name: Zip it and write SHA256 checksums
         id: pack
         shell: pwsh
         run: |
-          # release tags get e.g. ROMsManager-v0.1-win-x64.zip; other builds ROMsManager-win-x64.zip
+          # release tags get e.g. NeonRomManager-v0.1-win-x64.zip; other builds NeonRomManager-win-x64.zip
           $tag = if ($env:RELEASE_TAG) { "-$($env:RELEASE_TAG)" } else { "" }
-          $zip = "dist/ROMsManager$tag-win-x64.zip"
-          Compress-Archive -Path dist/ROMsManager -DestinationPath $zip
-          $lines = foreach ($f in @("dist/ROMsManager/ROMsManager.exe", $zip)) {
+          $zip = "dist/NeonRomManager$tag-win-x64.zip"
+          Compress-Archive -Path dist/NeonRomManager -DestinationPath $zip
+          $lines = foreach ($f in @("dist/NeonRomManager/NeonRomManager.exe", $zip)) {
             "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $f).Hash.ToLower(), (Split-Path $f -Leaf)
           }
           $lines | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Copy-Item dist/SHA256SUMS.txt dist/ROMsManager/
+          Copy-Item dist/SHA256SUMS.txt dist/NeonRomManager/
           Get-Content dist/SHA256SUMS.txt
           "zip=$zip" >> $env:GITHUB_OUTPUT
           $notes = ".github/release-notes/$($env:RELEASE_TAG).md"
           if (-not (Test-Path $notes)) {
             $notes = "dist/release-notes.md"
-            "Windows x64 build. Extract the zip and run ROMsManager.exe; check it against SHA256SUMS.txt." | Set-Content $notes
+            "Windows x64 build. Extract the zip and run NeonRomManager.exe; check it against SHA256SUMS.txt." | Set-Content $notes
           }
           "notes=$notes" >> $env:GITHUB_OUTPUT
           "## SHA256" >> $env:GITHUB_STEP_SUMMARY
@@ -92,11 +92,11 @@ jobs:
           Get-Content dist/SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
 
-      # the download is a zip of the ROMsManager folder: extract it, run ROMsManager.exe
+      # the download is a zip of the NeonRomManager folder: extract it, run NeonRomManager.exe
       - uses: actions/upload-artifact@v7
         with:
-          name: ROMsManager-windows
-          path: dist/ROMsManager/
+          name: NeonRomManager-windows
+          path: dist/NeonRomManager/
           if-no-files-found: error
 
       # a manual run creates the tag on the commit it built if the tag doesn't exist yet
@@ -106,7 +106,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          name: ROMs Manager ${{ env.RELEASE_TAG }} (Windows x64)
+          name: Neon Rom Manager ${{ env.RELEASE_TAG }} (Windows x64)
           body_path: ${{ steps.pack.outputs.notes }}
           prerelease: ${{ startsWith(env.RELEASE_TAG, 'v0.') }}
           files: |

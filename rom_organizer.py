@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ROM Organizer for Analogue - a simple desktop app that sorts ROM collections,
+Neon Rom Manager (formerly ROM Organizer) - a simple desktop app that sorts ROM collections,
 with first-class support for Analogue devices.
 
 Requirements: Python 3.8+ (tkinter is included with the standard installers).
@@ -83,7 +83,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-APP_NAME = "ROM Organizer"
+APP_NAME = "Neon Rom Manager"
 APP_VERSION = "0.6.5"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
