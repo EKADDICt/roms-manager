@@ -1,17 +1,20 @@
 # ROM Organizer — One App 4 All
 
 A desktop app that sorts a ROM collection for the device you play it on. It works out which
-console each file is for, sorts the files into the folders your flash cart or FPGA console
-expects, and can undo what it did. It also handles Nintendo Switch NSP / NSZ / XCI / XCZ
-compression, PlayStation `.pkg` files and game covers. The list is split into one tab per
-maker (Nintendo, Sony, Sega, Analogue...), with an arcade-style dark look (Arcade Neon).
+console each file is for, sorts the files into the folders your flash cart, FPGA console or
+Switch SD card expects, and can undo what it did. It also compresses and checks Nintendo Switch
+NSP / XCI files, reads PlayStation `.pkg` files, sends packages to a jailbroken PS5, sorts
+MAME / FBNeo arcade sets and shows game covers.
 
-It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build is
-produced by GitHub Actions.
+It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build
+(`ROMsManager.exe`) is produced by GitHub Actions.
 
 ---
 
 ## Contents
+- [Features at a glance](#features-at-a-glance)
+- [Supported consoles](#supported-consoles)
+- [Supported file formats](#supported-file-formats)
 - [Download (Windows)](#download-windows)
 - [Run from source](#run-from-source)
 - [What it does](#what-it-does)
@@ -19,9 +22,9 @@ produced by GitHub Actions.
 - [Arcade (MAME / FBNeo)](#arcade-mame--fbneo)
 - [PlayStation packages](#playstation-packages)
 - [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
+- [PS4 / PS5 exploit host](#ps4--ps5-exploit-host)
 - [Game covers](#game-covers)
 - [Settings and files it creates](#settings-and-files-it-creates)
-- [Supported systems and files](#supported-systems-and-files)
 - [Antivirus warnings and checksums](#antivirus-warnings-and-checksums)
 - [Building the .exe yourself](#building-the-exe-yourself)
 - [Tests](#tests)
@@ -31,9 +34,133 @@ produced by GitHub Actions.
 
 ---
 
+## Features at a glance
+- **Identifies every file.** The console comes from the file header, the extension, release-name
+  tags or the folder name. The region comes from name tags, the header or the disc serial.
+- **Sorts for your device.** Ready-made layouts for the Analogue Pocket, Analogue Duo,
+  SummerCart64, SD2SNES / FXPAK Pro, Mega Sg, Nt mini Noir, Super Nt, a Switch Atmosphere SD
+  card, or plain `Manufacturer / System` folders. **Undo last** puts everything back.
+- **Maker tabs.** One tab per maker (All, Nintendo, Sony, Sega, Analogue, Atari, NEC, SNK,
+  Commodore, Arcade, Other), each with its game count.
+- **Filters and duplicates.** Show or hide games by region and type (games, updates, DLC, hacks,
+  homebrew...), and find exact duplicates by MD5.
+- **Rename while sorting.** Six name patterns such as `Title [Region]` or
+  `[ID] Title [vVersion]`, or keep the original names.
+- **Nintendo Switch tools.** Compress and decompress NSP / XCI to NSZ / XCZ (with nsz), verify,
+  check NCA integrity and sort originals from modified or corrupted files, view contents in
+  NxFileViewer, and sort to a `/Games` folder on an Atmosphere SD card.
+- **PlayStation tools.** Read PS3 / PS4 / PS5 / PSP / Vita `.pkg` details, rename packages, send
+  PS4 / PS5 packages to a jailbroken PS5 with PS5Upload, build a package from a game folder,
+  and launch a PS4 / PS5 exploit host.
+- **Arcade sorting.** Sort MAME / FBNeo sets by category, working status, clones and non-games,
+  using your own catver.ini and DAT.
+- **Game covers.** Your own image, one next to the ROM, the icon inside a Switch or PS4 / PS5
+  file, or (if you turn it on) box art from libretro-thumbnails.
+- **Arcade Neon look**, with a **Settings** menu at the top right.
+- **Windows .exe** built by GitHub Actions, with nsz, 7-Zip support, Pillow and pycryptodome
+  included.
+
+## Supported consoles
+Grouped by manufacturer, as in the app's `Manufacturer / System` folders.
+
+| Manufacturer | Consoles |
+|---|---|
+| Nintendo | NES, Famicom Disk System, Super Nintendo, Game Boy, Game Boy Color, Game Boy Advance, Nintendo 64, 64DD, DS, 3DS, Virtual Boy, GameCube & Wii (one group), Switch, Pokémon Mini |
+| Sega | Genesis / Mega Drive, 32X, Master System, Game Gear, SG-1000, Sega CD, Saturn, Dreamcast |
+| Sony | PlayStation, PlayStation 2, PlayStation 3, PlayStation 4, PlayStation 5, PSP, PS Vita |
+| NEC | TurboGrafx-16 (PC Engine), TurboGrafx-CD |
+| Atari | 2600, 5200, 7800, Lynx, Jaguar |
+| SNK | Neo Geo, Neo Geo Pocket, Neo Geo Pocket Color |
+| Bandai | WonderSwan, WonderSwan Color |
+| Commodore | Commodore 64, Amiga |
+| Coleco | ColecoVision |
+| Mattel | Intellivision |
+| GCE | Vectrex |
+| Fairchild | Channel F |
+| Watara | Supervision |
+| Welback | Megaduck |
+| Arcade | MAME and FBNeo sets |
+
+The tab bar groups these as **All**, **Nintendo**, **Sony**, **Sega**, **Analogue**, **Atari**,
+**NEC**, **SNK**, **Commodore**, **Arcade** and **Other** (Bandai, Coleco, Mattel, GCE,
+Fairchild, Watara, Welback, plus unidentified files). **Analogue** isn't a maker: that tab shows
+the games Analogue devices can play.
+
+## Supported file formats
+### Nintendo
+
+| Console | Extensions |
+|---|---|
+| NES | `.nes` |
+| Famicom Disk System | `.fds` |
+| Super Nintendo | `.sfc` `.smc` `.swc` `.fig` `.bs` |
+| Game Boy / Color / Advance | `.gb` `.gbc` `.gba` |
+| Nintendo 64 / 64DD | `.n64` `.z64` `.v64` / `.ndd` |
+| DS / 3DS | `.nds` / `.3ds` `.cia` |
+| Virtual Boy | `.vb` |
+| GameCube & Wii | `.gcm` `.gcz` `.rvz` `.wbfs` `.wad`, plus `.iso` disc images |
+| Switch | `.nsp` `.xci`, and the compressed `.nsz` `.xcz` |
+| Pokémon Mini | `.min` |
+
+### Sega
+
+| Console | Extensions |
+|---|---|
+| Genesis / Mega Drive | `.md` `.gen` `.smd` |
+| 32X | `.32x` |
+| Master System | `.sms` `.scm` `.skr` |
+| Game Gear | `.gg` `.gkr` |
+| SG-1000 | `.sg` |
+| Sega CD, Saturn, Dreamcast | disc images (see generic formats) |
+
+### Sony
+
+| Console | Extensions |
+|---|---|
+| PlayStation, PlayStation 2 | disc images (see generic formats) |
+| PSP | `.pbp` `.cso`, `.iso` |
+| PS3, PS4, PS5, PSP, PS Vita | `.pkg`, told apart by the package header (see [PlayStation packages](#playstation-packages)) |
+
+### NEC, Atari, SNK, Bandai, Commodore and others
+
+| Console | Extensions |
+|---|---|
+| TurboGrafx-16 | `.pce` `.sgx` |
+| TurboGrafx-CD | disc images (`.cue` / `.bin`, `.chd`) |
+| Atari 2600 / 5200 / 7800 | `.a26` / `.a52` / `.a78` |
+| Atari Lynx | `.lnx` |
+| Atari Jaguar | `.j64` `.jag` |
+| Neo Geo | arcade-style `.zip` sets, found by folder name |
+| Neo Geo Pocket / Color | `.ngp` / `.ngc` |
+| WonderSwan / Color | `.ws` / `.wsc` |
+| Commodore 64 | `.d64` `.t64` `.prg` |
+| Amiga | `.adf` |
+| ColecoVision | `.col` `.ce0` `.ce1` `.cf0` |
+| Intellivision | `.int` `.intv` |
+| Vectrex | `.vec` |
+| Channel F | `.chf` |
+| Megaduck | `.md1` `.md2` |
+| Watara Supervision | `.sv` |
+
+### Generic formats
+These don't name a console on their own. The app works out the console from
+the file header, from tags in the file name, or from the folder name.
+- Archives: `.zip` `.7z` `.rar`. The app also looks at the ROM inside a `.zip`, and can extract
+  archives while organizing.
+- Disc images: `.iso` `.bin` `.cue` `.chd` `.img` `.gdi` `.cdi`. Multi-file discs (`.cue` +
+  `.bin` tracks, `.gdi`) stay together.
+- Other: `.rom` `.dsk`.
+- Arcade: MAME and FBNeo `.zip` sets (see [Arcade](#arcade-mame--fbneo)).
+
+### Identified from the header
+Whatever the extension: Game Boy / Color / Advance, DS, 3DS,
+N64, NES, FDS, SNES, Genesis, Master System, Game Gear, Lynx, Atari 7800, Neo Geo Pocket,
+PlayStation 1 / 2 / PSP discs, Saturn, Sega CD, Dreamcast and GameCube / Wii discs, CHD images,
+Switch NSP (PFS0) / XCI, and PlayStation packages.
+
 ## Download (Windows)
 1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
-   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6.1 at the time of writing).
+   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6.4 at the time of writing).
 2. Extract the whole zip.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
@@ -104,6 +231,11 @@ Other options:
   region then A-Z, or by release type (Official / Hacks / Homebrew / Betas / Demos / Unlicensed).
 - **Library:** move or copy, or organize an existing library in place.
 - **Archives:** extract `.zip` / `.7z` / `.rar` while organizing, and optionally delete the archive.
+- **Rename files:** keep the original names, or rename while sorting with one of six patterns:
+  `Title [Region]`, `[Region] Title`, `Title [Region] [ID] [vVersion]`, `Title [ID] [vVersion]`,
+  `[ID] Title [vVersion]` or `[ID] [Region] Title [vVersion]`. A part a file doesn't have is
+  left out (the ID is the Switch title ID or the PlayStation package ID). Two files that would
+  get the same name are numbered ` (2)`. Multi-file discs and arcade sets are never renamed.
 - **Duplicates:** **Find duplicates** compares MD5 hashes; exact duplicates can be kept, skipped
   or moved to `_Duplicates`.
 - **Saves:** save files follow moved ROMs on the Pocket, SC64 and SD2SNES.
@@ -122,7 +254,9 @@ and the Switch buttons work inside the current tab, and the app reopens on the t
 
 **Look and Settings.** The app uses one theme, **Arcade Neon**: a near-black cabinet with
 neon magenta and cyan, inspired by arcade machines (original colours, no logos). **Settings** at
-the top right holds: Look up covers online, Open covers folder, Switch NSZ settings..., Switch NCA integrity check... and About.
+the top right holds: Look up covers online, Open covers folder, Open keys folder, Switch NSZ
+settings..., Switch NCA integrity check..., PS5Upload (send to PS5)..., PS4 / PS5 exploit host
+(jailbreak)..., Download PS4 / PS5 exploit host, and About.
 Colours live in `THEMES` in `rom_organizer.py`, and `tests/test_themes.py` checks that text stays
 readable.
 
@@ -274,6 +408,24 @@ phantomptr, which installs them on a jailbroken PS5.
   computer and saved in **Save into** (or PS5Upload's own output folder).
 - The PS5 address, engine address, app path and package options are saved in the settings file.
 
+## PS4 / PS5 exploit host
+The **Sony** tab also has an **Exploit Host...** button (also in the right-click menu and in
+Settings). It starts `ps-exploit-host-full.exe` from
+[soniciso1/poopicker](https://github.com/soniciso1/poopicker), a separate Windows app you
+download yourself. It runs an offline DNS and web server on this computer that serves the PS4 /
+PS5 jailbreak pages to the console's browser.
+- **Download PS5 exploit host** (a link on the Sony tab, also in the right-click menu, Settings
+  and the Exploit Host window) opens that project's latest release page.
+- The app looks for the exe next to itself, in an `ExploitHost` folder, in your user folder and
+  on PATH, or you pick it once.
+- The window lets you set this computer's IP address, the guide site (**List sites** asks the
+  exe which ones it has), whether firmware and game updates are allowed (both blocked by
+  default, so an update can't remove the jailbreak), and extra command-line options.
+- The exploit host needs administrator rights (ports 53, 80 and 443). Set the console's DNS to
+  this computer's address.
+- ROM Organizer only launches it with its documented options. None of its code is copied or
+  bundled.
+
 ## Game covers
 Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
 1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
@@ -312,27 +464,12 @@ the app.**
 ## Settings and files it creates
 | Path | What |
 |---|---|
-| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, PS5Upload address and path, online covers on/off |
+| `~/.rom_organizer_config.json` | All settings: folders, device, options, filters, last tab, theme, nsz options, keys path, NxFileViewer path, PS5Upload address and path, exploit host options, online covers on/off |
 | `~/.rom_organizer_undo.json` | The last organize, for **Undo last** |
 | `~/.rom_organizer_arcade.json` | catver.ini and DAT contents already read, so a big listxml is parsed once |
 | `~/.rom_organizer_covers/` | Saved covers (PNG, at most 512 px), `index.json` (where each cover came from, recent misses), `lists/` (libretro name lists, kept 30 days) |
 
 `~` is your user folder (`C:\Users\<you>` on Windows). Delete the covers folder to clear the cache.
-
-## Supported systems and files
-Atari 2600 / 5200 / 7800 / Jaguar / Lynx, ColecoVision, Commodore 64 / Amiga, Fairchild
-Channel F, Intellivision, Megaduck, Neo Geo, Neo Geo Pocket (Color), NES, Famicom Disk System,
-SNES, Game Boy / Color / Advance, Virtual Boy, Nintendo 64 / 64DD, DS, 3DS, GameCube & Wii,
-Switch, Pokemon Mini, Sega SG-1000 / Master System / Game Gear / Genesis / 32X / CD / Saturn /
-Dreamcast, TurboGrafx-16 / CD, PlayStation 1 / 2 / 3 / 4 / 5, PSP, PS Vita, Vectrex, Watara
-Supervision, WonderSwan (Color), and Arcade.
-
-These are identified from their headers: GB / GBC / GBA, NDS, 3DS, N64, NES, FDS, SNES, Genesis,
-SMS, Game Gear, Lynx, 7800, NGP, PlayStation 1 / 2 / PSP, Saturn, Sega CD, Dreamcast and
-GameCube / Wii discs, CHD images, Switch PFS0 / XCI and PlayStation packages. Ambiguous
-extensions (`.zip`, `.7z`, `.iso`, `.bin`, `.chd` ...) are sorted by header, tags or folder name.
-
----
 
 ## Antivirus warnings and checksums
 The .exe is not code-signed, and programs built with PyInstaller are often flagged by antivirus
@@ -441,6 +578,10 @@ is saved). Use it with games you own.
 - [PS5Upload](https://github.com/phantomptr/ps5upload) by phantomptr (GPL-3.0).
   - It is a separate program that you download yourself.
   - This app only launches it and calls its local API; none of its code is copied or bundled.
+- [poopicker / PS4 / PS5 exploit host](https://github.com/soniciso1/poopicker) by soniciso1
+  (no license given).
+  - It is a separate program that you download yourself.
+  - This app only launches it and never bundles or modifies it.
 - Box art: [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails),
   downloaded on demand when you turn it on, and never redistributed.
 - The Windows build also bundles [py7zr](https://github.com/miurahr/py7zr) (LGPL-2.1+),
