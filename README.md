@@ -28,6 +28,7 @@ switch to the renamed build.
 - [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
 - [PS4 / PS5 exploit host](#ps4--ps5-exploit-host)
 - [PS4 controller status](#ps4-controller-status)
+- [8BitDo SN30 status](#8bitdo-sn30-status)
 - [Game covers](#game-covers)
 - [Settings and files it creates](#settings-and-files-it-creates)
 - [Antivirus warnings and checksums](#antivirus-warnings-and-checksums)
@@ -57,6 +58,8 @@ switch to the renamed build.
 - **PlayStation tools.** Read PS3 / PS4 / PS5 / PSP / Vita `.pkg` details, rename packages, send
   PS4 / PS5 packages to a jailbroken PS5 with PS5Upload, build a package from a game folder,
   launch a PS4 / PS5 exploit host, and see whether a PS4 controller is plugged in and its battery.
+- **Controller status.** The Nintendo tab shows whether an 8BitDo SN30 is connected, with the
+  SN30 Pro's battery when it reports it.
 - **Arcade sorting.** Sort MAME / FBNeo sets by category, working status, clones and non-games,
   using your own catver.ini and DAT.
 - **Game covers.** Your own image, one next to the ROM, the icon inside a Switch or PS4 / PS5
@@ -203,7 +206,7 @@ python rom_organizer.py
 - Optional extras:
   - `pip install nsz` for the Switch tools and Switch icons (it also installs pycryptodome).
   - `pip install pillow` for JPG covers and cover resizing (PNG and GIF covers work without it).
-  - `pip install hidapi` for the PS4 controller status on the Sony tab.
+  - `pip install hidapi` for the controller status (PS4 controller on the Sony tab, 8BitDo SN30 on the Nintendo tab).
   - `pip install py7zr`, or a 7-Zip install, for `.7z`. `.rar` needs 7-Zip or unrar.
 
 ---
@@ -454,7 +457,7 @@ PS5 jailbreak pages to the console's browser.
 ## PS4 controller status
 The Sony tab shows whether a PS4 controller (DualShock 4, first or second model, or Sony's USB
 wireless adapter) is connected to this computer, and its battery, for example
-`PS4 controller: connected (USB), battery 70% - charging`.
+`PS4 controller: USB, 70% charging`.
 - **USB and Bluetooth.** Over Bluetooth the controller must already be paired in Windows.
 - **Battery** is shown in steps of 10%, as the controller reports it, with "charging" or "full"
   while the cable is plugged in.
@@ -465,7 +468,21 @@ wireless adapter) is connected to this computer, and its battery, for example
 - It reads the controller's own status report through [hidapi](https://github.com/trezor/cython-hidapi)
   and only reads: it never sends anything that changes the controller.
 
-## Game covers
+## 8BitDo SN30 status
+The Nintendo tab shows whether an 8BitDo SN30 controller is connected to this computer, for
+example `8BitDo SN30 Pro: Bluetooth, 81%`. It works like the PS4 controller status: checked when
+you open the tab and every 10 seconds, click the text to check right away, read only.
+- **Battery: SN30 Pro only, in D-input mode, with current firmware.** Turn the pad on with
+  **B + Start** (D-input). The battery is read from the pad's extended status report, the same
+  one SDL reads; older firmware doesn't send it, and the label then says
+  "needs newer controller firmware" (update it with 8BitDo's Firmware Updater).
+- **Other SN30 models and modes: connection only.** The original SN30, SN30 Pro+, the 2.4G
+  versions, and an SN30 Pro in Switch or macOS mode are found by the name they report
+  ("8BitDo SN30 ...") and shown as connected, without a battery.
+- **Not found in X-input mode.** In X-input mode (**X + Start**) the pad presents itself as a
+  plain Xbox 360 controller, with no 8BitDo name, so it can't be told apart and shows as
+  "not connected". Windows doesn't give a battery level for wired or 8BitDo X-input pads either.
+
 Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
 1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
 2. **An image next to the ROM** with the same name (`Game (USA).png`), or in a `covers`,
@@ -582,6 +599,9 @@ app and runs `tests/smoke_exe.py` on the result.
 - **PS4 controller status.** Not tested with a real controller. The battery and cable bits are
   read where Linux's hid-sony driver reads them, and the tests use made-up USB and Bluetooth
   reports. Bluetooth on Windows is the least certain part.
+- **8BitDo SN30 status.** Not tested with a real controller. The SN30 Pro ids and its battery
+  byte follow SDL's 8BitDo driver (`SDL_hidapi_8bitdo.c`); other SN30 models are matched by name
+  only, since their ids aren't published. The tests use made-up reports and device lists.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
