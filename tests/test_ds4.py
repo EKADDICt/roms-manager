@@ -92,4 +92,5 @@ ck("enumerate errors: not connected, no crash", not ro.ds4_status(Broken()).conn
 
 ck("no hidapi: says so", "hidapi" in ro.ds4_status(hid=None).label() if ro._hid() is None else True)
 
-print("PASS" if not f else f"{f} FAILED"); sys.exit(1 if f else 0)
+print("FAILURES:", f)
+sys.exit(1 if f else 0)
