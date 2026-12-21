@@ -28,6 +28,7 @@ class FakeDev:
             raise OSError("try again")
         return [rid] + [0] * 15
     def read(self, n, timeout_ms=0): return self.hid.reports.get(self.path, [])
+    def write(self, data): return len(data)
     def close(self): pass
 class FakeHid:
     """devs: enumerate() rows; reports: path -> the input report that device keeps sending."""
@@ -89,10 +90,10 @@ for label, args, want in [
     ("Pro, D-input Bluetooth", (0x2DC8, 0x6101, "", 2, MAC, "8BitDo SN30 Pro", sn30(70, 1)), "8BitDo SN30 Pro: Bluetooth, 70%"),
     ("Pro, X-input Bluetooth", (0x045E, 0x02E0, XBT, 2, MAC, "8BitDo SN30 Pro"), "8BitDo SN30 Pro: Bluetooth, no battery info in X-input mode"),
     ("Pro, X-input USB, own name", (0x045E, 0x028E, X360, 1, "", "8BitDo SN30 Pro"), "8BitDo SN30 Pro: USB, no battery info in X-input mode"),
-    ("Pro, Switch Bluetooth", (0x057E, 0x2009, "Pro Controller", 2, MAC, "Pro Controller"), "8BitDo controller: Bluetooth, no battery info in Switch mode"),
+    ("Pro, Switch Bluetooth", (0x057E, 0x2009, "Pro Controller", 2, MAC, "Pro Controller"), "8BitDo controller: Bluetooth, no battery report"),
     ("Pro, macOS Bluetooth", (0x054C, 0x05C4, "Wireless Controller", 2, MAC, "Wireless Controller"), "8BitDo controller: Bluetooth, no battery info in macOS mode"),
-    ("SN30, D-input Bluetooth", (0x2DC8, 0x2862, "", 2, MAC, "8BitDo SN30 GamePad"), "8BitDo SN30: Bluetooth, battery not reported"),
-    ("SN30, X-input Bluetooth", (0x045E, 0x02E0, XBT, 2, MAC, "8Bitdo SNES30 GamePad(x)"), "8BitDo SN30: Bluetooth, no battery info in X-input mode"),
+    ("SN30, D-input Bluetooth", (0x2DC8, 0x2862, "", 2, MAC, "8BitDo SN30 GamePad"), "8BitDo SN30: Bluetooth, battery only in Switch mode (Start + Y)"),
+    ("SN30, X-input Bluetooth", (0x045E, 0x02E0, XBT, 2, MAC, "8Bitdo SNES30 GamePad(x)"), "8BitDo SN30: Bluetooth, battery only in Switch mode (Start + Y)"),
     ("SN30, X-input Bluetooth, name unreadable", (0x045E, 0x02E0, XBT, 2, MAC), "8BitDo controller: Bluetooth, no battery info in X-input mode")]:
     got = mode(*args)
     ck(label, got == [want], got)

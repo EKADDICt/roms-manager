@@ -61,8 +61,8 @@ What it does
   * Sony tab: shows every PS4 controller (DualShock 4) plugged in over USB or
     paired over Bluetooth, and its battery %, read through hidapi.
   * The same for 8BitDo controllers, each on the tab of the system it is styled on
-    (battery on the Pro and newer Ultimate models that report it; connection only
-    otherwise).
+    (battery on the Pro and newer Ultimate models that report it, and on any model
+    in Switch mode over Bluetooth; connection only otherwise).
 """
 from __future__ import annotations
 
@@ -5266,6 +5266,7 @@ class ControllerStatus:
     full: bool = False
     note: str = ""                # why the battery is unknown, or why nothing was found
     title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30 Pro"
+    approx: bool = False          # the pad only reports coarse steps: "about 75%"
 
     def label(self) -> str:
         t = self.title
@@ -5276,7 +5277,8 @@ class ControllerStatus:
             return f"{t}: connected{via}, battery unknown" + (
                 f" - {self.note}" if self.note else "")
         state = " - full" if self.full else " - charging" if self.charging else ""
-        return f"{t}: connected{via}, battery {self.battery}%{state}"
+        about = "about " if self.approx else ""
+        return f"{t}: connected{via}, battery {about}{self.battery}%{state}"
 
     def short(self) -> str:
         """The label on the maker tab, which has little room: "8BitDo SN30 Pro: USB,
@@ -5288,7 +5290,8 @@ class ControllerStatus:
         if self.battery is None:
             return f"{t}: {via}, {self.note or 'battery unknown'}"
         state = " full" if self.full else " charging" if self.charging else ""
-        return f"{t}: {via}, {self.battery}%{state}"
+        about = "about " if self.approx else ""
+        return f"{t}: {via}, {about}{self.battery}%{state}"
 
 
 @dataclass
@@ -5611,6 +5614,17 @@ EIGHTBITDO_USB_REPORT, EIGHTBITDO_BT_REPORT, EIGHTBITDO_PLAIN_REPORT = 0x04, 0x0
 EIGHTBITDO_BATTERY_BYTE = 14
 EIGHTBITDO_FULL_REPORT = 34
 
+# In Switch mode over Bluetooth a pad speaks the Switch Pro Controller's protocol, whose full
+# (0x30, 0x31) and command-reply (0x21) reports hold the battery in byte 2: bits 5-7 = level 0-4,
+# bit 4 = charging (Linux hid-nintendo, SDL_hidapi_switch.c). The only battery route found for pads
+# such as the original SN30. By default the pad sends short 0x3F reports without it, so ask for its
+# device info (command 0x02): the reply has it, and the report mode a game relies on stays as is.
+SWITCH_BATTERY_REPORTS = {0x21, 0x30, 0x31}
+SWITCH_BATTERY_BYTE = 2
+SWITCH_NO_RUMBLE = bytes((0x00, 0x01, 0x40, 0x40)) * 2
+# output report 0x01, packet number, rumble, command; 49 bytes over Bluetooth
+SWITCH_INFO_REQUEST = (bytes((0x01, 0x00)) + SWITCH_NO_RUMBLE + bytes((0x02,))).ljust(49, b"\0")
+
 
 @dataclass
 class EightBitDoStatus(ControllerStatus):
@@ -5633,6 +5647,20 @@ def eightbitdo_battery_from_report(report, how="feature") -> tuple[int, bool, bo
         return None
     full = level == 100
     return level, charging and not full, full
+
+
+def switch_battery_from_report(report) -> tuple[int, bool, bool] | None:
+    """(percent in steps of 25, charging, full) from a Switch-protocol input report, report id
+    first. None for a report without battery data."""
+    data = bytes(report or b"")
+    if len(data) <= SWITCH_BATTERY_BYTE or data[0] not in SWITCH_BATTERY_REPORTS:
+        return None
+    b = data[SWITCH_BATTERY_BYTE]
+    level, plugged = b >> 5, bool(b & 0x10)
+    if level > 4:
+        return None
+    full = plugged and level == 4
+    return level * 25, plugged and not full, full
 
 
 def eightbitdo_model(info) -> tuple[str, str] | None:
@@ -5712,6 +5740,44 @@ def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
             pass
 
 
+def _switch_read_battery(hid, info, st, timeout_ms, tries=2, max_reads=60):
+    """Fill in the battery of `st`, a pad in Switch mode over Bluetooth, or its note. Takes at
+    most about (tries + 1) * timeout_ms."""
+    try:
+        dev = hid.device()
+        dev.open_path(info["path"])
+    except Exception:
+        st.note = "in use by another program"
+        return
+    try:
+        st.note = "no battery report"
+        for attempt in range(tries + 1):
+            if attempt:  # the first round only listens: a game may have full reports on already
+                dev.write(SWITCH_INFO_REQUEST)
+            end = time.monotonic() + timeout_ms / 1000
+            for _ in range(max_reads):  # short reports can come in between while buttons are used
+                left = int((end - time.monotonic()) * 1000)
+                rep = dev.read(64, left) if left > 0 else None
+                if not rep:
+                    break
+                got = switch_battery_from_report(rep)
+                if not got:
+                    continue
+                if got[0] == 0 and not got[1]:  # also what a pad that leaves the byte blank sends
+                    st.note = "battery empty or not reported"
+                else:
+                    st.battery, st.charging, st.full = got
+                    st.approx, st.note = True, ""
+                return
+    except Exception as e:
+        st.note = f"read failed ({e.__class__.__name__})"
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
 def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
                         timeout_ms: int = 250) -> list[EightBitDoStatus]:
     """Every connected 8BitDo pad made for `tab`'s systems (None = any), with its battery where
@@ -5731,6 +5797,10 @@ def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
         mode = EIGHTBITDO_POSES.get(ids)
         if how:
             _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms)
+        elif mode == "Switch" and bus != 1:
+            _switch_read_battery(hid, info, st, timeout_ms)
+        elif name in ("SN30", "SF30") and bus == 2:
+            st.note = "battery only in Switch mode (Start + Y)"
         elif mode:
             st.note = f"no battery info in {mode} mode"
         elif name in EIGHTBITDO_BATTERY_MODELS:
