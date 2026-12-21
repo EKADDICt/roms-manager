@@ -60,12 +60,14 @@ What it does
     roms-manager only starts it with its documented options, bundling no code.
   * Sony tab: shows whether a PS4 controller (DualShock 4) is plugged in over
     USB or paired over Bluetooth, and its battery %, read through hidapi.
-  * Nintendo tab: the same for an 8BitDo SN30 (battery on an SN30 Pro in D-input
-    mode with current firmware; connection only otherwise).
+  * The same for 8BitDo controllers, each on the tab of the system it is styled on
+    (battery on the Pro and newer Ultimate models that report it; connection only
+    otherwise).
 """
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import json
 import math
@@ -5262,7 +5264,8 @@ class ControllerStatus:
     charging: bool = False
     full: bool = False
     note: str = ""                # why the battery is unknown, or why nothing was found
-    title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30"
+    title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30 Pro"
+    more: int = 0                 # other models connected at the same time
 
     def label(self) -> str:
         t = self.title
@@ -5276,16 +5279,17 @@ class ControllerStatus:
         return f"{t}: connected{via}, battery {self.battery}%{state}"
 
     def short(self) -> str:
-        """The label on the tab's filter row, which has little room: "8BitDo SN30 Pro: USB,
+        """The label on the maker tab, which has little room: "8BitDo SN30 Pro: USB,
         55% charging", "PS4 controller: Bluetooth, in use by another program"."""
         t = self.title
         if not self.connected:
             return f"{t}: {self.note or 'not connected'}"
         via = self.connection or "connected"
+        more = f" (+{self.more} more)" if self.more else ""
         if self.battery is None:
-            return f"{t}: {via}, {self.note or 'battery unknown'}"
+            return f"{t}: {via}, {self.note or 'battery unknown'}{more}"
         state = " full" if self.full else " charging" if self.charging else ""
-        return f"{t}: {via}, {self.battery}%{state}"
+        return f"{t}: {via}, {self.battery}%{state}{more}"
 
 
 @dataclass
@@ -5394,32 +5398,120 @@ def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
     return best
 
 
-# ---- 8BitDo SN30 status -------------------------------------------------------------------
-# SN30 Pro (and other SN30 pads) on the Nintendo tab: connected or not, and the battery where the
-# pad reports it. Same hidapi route as the DS4. Battery comes from the SN30 Pro's "enhanced"
-# report (current firmware, D-input mode: hold B + Start to turn on), read the way SDL's
-# hidapi_8bitdo driver reads it: feature report 0x06 answers when enhanced mode is there, then
-# input report 0x04 (USB) / 0x01 (Bluetooth) byte 14 = bit 7 charging + 7-bit percent (100 =
-# charged). Other SN30 models, other modes and old firmware: connection only.
+# ---- 8BitDo controllers, by system ---------------------------------------------------------
+# Every 8BitDo pad goes on the tab of the system it is styled on (M30 = Sega, NEOGEO = SNK...);
+# the modern Switch / PC pads (Pro, Ultimate, Lite, Micro, Zero) go on Nintendo and the
+# Xbox-licensed ones on Other (there is no Xbox tab). A pad is recognised by the name it
+# reports first, because 8BitDo reuses ids between models (2DC8:3106 is several of them), then by
+# its USB / Bluetooth id. Ids: SDL (usb_ids.h, controller_list.h), Linux xpad.c, fwupd's ebitdo
+# plugin, SDL_GameControllerDB and game-devices-udev. Models without ids here (Arcade Controller,
+# PCE / TG16, Lite, FlipPad...) have none published: found by name only.
 EIGHTBITDO_VID = 0x2DC8
-SN30_PRODUCTS = {0x6001: "SN30 Pro", 0x6101: "SN30 Pro"}  # D-input mode (USB / Bluetooth ids)
-SN30_FEATURE_ENHANCED = 0x06
-SN30_USB_REPORT, SN30_BT_REPORT = 0x04, 0x01
-SN30_BATTERY = 14
+# (tab, name, pattern in the reported name, product ids under 2DC8); the first pattern wins.
+EIGHTBITDO_MODELS = [
+    # styled on one system
+    ("SNK", "NEOGEO", r"neo ?geo", (0x9025, 0x9026)),
+    ("NEC", "PCE / TG16", r"pce|tg-?16|turbografx|pc engine", ()),
+    ("Arcade", "N30 Arcade", r"\bn(es)?30 arcade", ()),
+    ("Arcade", "F30 Arcade", r"\bfc?30 arcade|^joy$", (0x1002,)),
+    ("Arcade", "Arcade Stick", r"arcade (stick|joystick)", (0x3207,)),
+    ("Arcade", "Arcade Controller", r"arcade", ()),
+    ("Sega", "M30", r"\bm30\b", (0x0651, 0x200A, 0x5001, 0x5006, 0x5101)),
+    ("Sega", "S30 (Saturn mod kit)", r"\bs30\b|saturn", (0x6728,)),
+    ("Sony", "P30 (PlayStation mod kit)", r"\bp30\b", (0x5107, 0x5108)),
+    ("Nintendo", "SN30 Pro+", r"\bsn30 pro ?(\+|plus)", (0x6002, 0x6102)),
+    ("Nintendo", "SN30 Pro", r"\bsn30 pro", (0x2100, 0x2101, 0x6001, 0x6101)),
+    ("Nintendo", "SF30 Pro", r"\bsf30 pro", (0x6000, 0x6100)),
+    ("Nintendo", "N30 Pro 2", r"\bn30 pro ?2", (0x2865, 0x9015)),
+    ("Nintendo", "N30 Pro", r"\bn(es)?30 pro", (0x3820, 0x9001)),
+    ("Nintendo", "F30 Pro", r"\bfc?30 pro", (0x3810, 0x9000)),
+    ("Nintendo", "SN30", r"\bsn(es)?30", (0x2840, 0x2862, 0x3000, 0x5103, 0x9012, 0xAB20)),
+    ("Nintendo", "SF30", r"\bsfc?30", (0x2830, 0x3001, 0xAB21)),
+    ("Nintendo", "N30", r"\bn(es)?30", (0x02E0, 0x1003, 0x1080, 0x2820, 0x5104, 0xAB12)),
+    ("Nintendo", "F30", r"\bfc?30", (0x2810, 0xAB11)),
+    ("Nintendo", "Dogbone (NES mod kit)", r"dogbone", (0x5109,)),
+    ("Nintendo", "N64 (mod kit)", r"\bn64\b", (0x2869, 0x3830, 0x9002)),
+    ("Nintendo", "64", r"^64\b", (0x3019,)),
+    ("Nintendo", "GameCube (mod kit)", r"\bngc\b|gamecube", (0x286A,)),
+    ("Nintendo", "GC", r"^gc\b", ()),
+    # Xbox-licensed
+    ("Other", "Ultimate 3-mode for Xbox", r"ultimate 3-mode", (0x200F, 0x201B)),
+    ("Other", "Ultimate 3E for Xbox", r"ultimate 3e", ()),
+    ("Other", "Ultimate 3 for Xbox", r"ultimate 3(?!c)", (0x202F, 0x901B)),
+    ("Other", "Ultimate Mini for Xbox", r"ultimate mini", (0x2019,)),
+    ("Other", "Ultimate C for Xbox", r"ultimate c\b.*xbox", (0x2025,)),
+    ("Other", "Ultimate 3C+ for Xbox", r"ultimate 3c ?(\+|plus).*xbox", ()),
+    ("Other", "Ultimate for Xbox", r"ultimate\b.*xbox", (0x2002, 0x2003)),
+    ("Other", "Pro 2 for Xbox", r"pro ?2\b.*xbox", (0x2000, 0x201E)),
+    ("Other", "Lite SE for Xbox", r"lite se\b.*xbox", ()),
+    # modern Switch / PC / phone pads
+    ("Nintendo", "Ultimate 3C+", r"ultimate 3c ?(\+|plus)", (0x2067,)),
+    ("Nintendo", "Ultimate 3C", r"ultimate 3c", ()),
+    ("Nintendo", "Ultimate 2C", r"ultimate 2c", (0x301B, 0x301C, 0x301D, 0x310A)),
+    ("Nintendo", "Ultimate 2", r"ultimate 2(?!\.)", (0x310B, 0x6011, 0x6012)),
+    ("Nintendo", "Ultimate C", r"ultimate c\b", (0x3015, 0x3016, 0x3017)),
+    ("Nintendo", "Ultimate Mobile", r"ultimate mobile", ()),
+    ("Nintendo", "Ultimate", r"ultimate", (0x3011, 0x3012, 0x3013, 0x3109, 0x6007)),
+    ("Nintendo", "Pro 3", r"\bpro ?3", (0x6009,)),
+    ("Nintendo", "Pro 2", r"\bpro ?2", (0x3010, 0x6003, 0x6006, 0x6103)),
+    ("Nintendo", "Lite SE", r"lite se", (0x5111,)),
+    ("Nintendo", "Lite 2", r"lite ?2", (0x5112,)),
+    ("Nintendo", "Lite", r"\blite\b", ()),
+    ("Nintendo", "Micro", r"\bmicro\b", (0x9020,)),
+    ("Nintendo", "Zero 2", r"zero ?2", (0x3230, 0x9018)),
+    ("Nintendo", "Zero", r"\bzero\b", ()),
+    ("Nintendo", "FlipPad", r"flip ?pad", ()),
+    # one id shared by the Ultimate, the Pro 2 Wired and others in X-input mode
+    ("Nintendo", "Ultimate / Pro 2 Wired", r"(?!)", (0x3106,)),
+]
+EIGHTBITDO_UNKNOWN = ("Other", "controller")  # an 8BitDo pad that is newer than this list
+EIGHTBITDO_IDS = {(EIGHTBITDO_VID, pid): (tab, name)
+                  for tab, name, _rx, pids in EIGHTBITDO_MODELS for pid in pids}
+# The first pads (2013-2017) used other companies' vendor numbers: exact id pairs only.
+EIGHTBITDO_IDS.update({
+    (0x1235, 0xAB11): ("Nintendo", "F30"), (0x1235, 0xAB12): ("Nintendo", "N30"),
+    (0x1235, 0xAB20): ("Nintendo", "SN30"), (0x1235, 0xAB21): ("Nintendo", "SF30"),
+    (0x2810, 0x0009): ("Nintendo", "SF30"), (0x2820, 0x0009): ("Nintendo", "SN30"),
+    (0x1002, 0x9000): ("Nintendo", "F30 Pro"), (0x2002, 0x9000): ("Nintendo", "N30 Pro"),
+    (0x3820, 0x0009): ("Nintendo", "N30 Pro"), (0x05A0, 0x3232): ("Nintendo", "Zero"),
+    (0x8000, 0x1002): ("Arcade", "F30 Arcade"), (0x1080, 0x0009): ("Arcade", "F30 Arcade")})
+# 8BitDo things that aren't pads: retro receivers, USB adapters, and a pad in firmware-update mode.
+EIGHTBITDO_NOT_PADS = {0x3100, 0x3101, 0x3102, 0x3103, 0x3104, 0x3105, 0x5750}
+
+# Battery, read the way SDL's hidapi_8bitdo driver does: input report byte 14 = bit 7 charging +
+# 7-bit percent (100 = charged). These are D-input / Bluetooth mode ids. How each says it has it:
+#   "feature": feature report 0x06 answers (current firmware); input report 0x04 USB / 0x01 BT
+#   "size":    input reports are 34 bytes (current firmware) rather than 12
+#   "always":  every firmware has it
+EIGHTBITDO_BATTERY = {
+    0x6000: "feature", 0x6100: "feature",                     # SF30 Pro
+    0x6001: "feature", 0x6101: "feature",                     # SN30 Pro
+    0x6003: "feature", 0x6006: "feature", 0x6009: "feature",  # Pro 2, Pro 3
+    0x6011: "size", 0x6012: "size",                           # Ultimate 2
+    0x202F: "always", 0x2067: "always"}                       # Ultimate 3, Ultimate 3C+
+EIGHTBITDO_BATTERY_MODELS = {EIGHTBITDO_IDS[EIGHTBITDO_VID, pid][1] for pid in EIGHTBITDO_BATTERY}
+EIGHTBITDO_FEATURE = 0x06
+EIGHTBITDO_USB_REPORT, EIGHTBITDO_BT_REPORT, EIGHTBITDO_PLAIN_REPORT = 0x04, 0x01, 0x03
+EIGHTBITDO_BATTERY_BYTE = 14
+EIGHTBITDO_FULL_REPORT = 34
 
 
 @dataclass
-class SN30Status(ControllerStatus):
-    title: str = "8BitDo SN30"
+class EightBitDoStatus(ControllerStatus):
+    title: str = "8BitDo controller"
 
 
-def sn30_battery_from_report(report) -> tuple[int, bool, bool] | None:
-    """(percent, charging, full) from one SN30 Pro enhanced input report, report id first.
-    None for any other report (old 9-byte firmware report, 0x03 report, a too-short read)."""
+def eightbitdo_battery_from_report(report, how="feature") -> tuple[int, bool, bool] | None:
+    """(percent, charging, full) from one input report, report id first; `how` is the pad's
+    EIGHTBITDO_BATTERY value. None for a report without battery data (old firmware, too short)."""
     data = bytes(report or b"")
-    if len(data) <= SN30_BATTERY or data[0] not in (SN30_USB_REPORT, SN30_BT_REPORT):
+    ids = {EIGHTBITDO_USB_REPORT, EIGHTBITDO_BT_REPORT}
+    if how != "feature":
+        ids.add(EIGHTBITDO_PLAIN_REPORT)
+    need = EIGHTBITDO_FULL_REPORT if how == "size" else EIGHTBITDO_BATTERY_BYTE + 1
+    if len(data) < need or data[0] not in ids:
         return None
-    b = data[SN30_BATTERY]
+    b = data[EIGHTBITDO_BATTERY_BYTE]
     charging, level = bool(b & 0x80), b & 0x7F
     if level > 100:  # not a battery value: treat the report as unreadable
         return None
@@ -5427,100 +5519,134 @@ def sn30_battery_from_report(report) -> tuple[int, bool, bool] | None:
     return level, charging and not full, full
 
 
-def _sn30_name(info) -> str:
-    """The pad's name for the label ("SN30 Pro", "SN30 Pro+", ...), or "" when this HID device
-    is not an SN30. Known 8BitDo ids first, then any device whose name says 8BitDo + SN30
-    (other SN30 models and modes, whose ids aren't documented)."""
+def eightbitdo_model(info) -> tuple[str, str] | None:
+    """(tab, model name) of a HID device from hidapi's enumerate, None when it isn't an 8BitDo
+    pad (another maker's, or an 8BitDo keyboard, mouse, adapter or receiver)."""
     vid, pid = info.get("vendor_id", 0), info.get("product_id", 0)
-    prod = (info.get("product_string") or "").strip()
-    maker = (info.get("manufacturer_string") or "").strip()
-    text = f"{maker} {prod}".lower()
-    i = prod.lower().find("sn30")
-    if vid == EIGHTBITDO_VID and pid in SN30_PRODUCTS:
-        return prod[i:].strip() if i >= 0 else SN30_PRODUCTS[pid]
-    if "sn30" in text and (vid == EIGHTBITDO_VID or "8bitdo" in text):
-        return prod[i:].strip() if i >= 0 else "SN30"
-    return ""
+    prod = (info.get("product_string") or "").strip().lower()
+    maker = (info.get("manufacturer_string") or "").lower()
+    ours = vid == EIGHTBITDO_VID or "8bitdo" in prod or "8bitdo" in maker
+    if ours:
+        if re.search(r"keyboard|mouse|numpad|speaker|remote|\bdock\b|adapter|retro receiver",
+                     prod):
+            return None
+        # "Controller (8BitDo Pro 2)", "8Bitdo SF30 Pro   8BitDo SN30 Pro+": the last name counts
+        name = re.sub(r"[\s()_]+", " ", prod.split("8bitdo")[-1]).strip()
+        for tab, model, rx, _pids in EIGHTBITDO_MODELS:
+            if re.search(rx, name):
+                return tab, model
+    known = EIGHTBITDO_IDS.get((vid, pid))
+    if known:
+        return known
+    if not ours or (vid == EIGHTBITDO_VID and pid in EIGHTBITDO_NOT_PADS) or re.search(
+            r"rece?ie?ver", prod):
+        return None
+    if info.get("usage_page") and not _is_gamepad(info):
+        return None  # a keyboard, mouse or vendor interface
+    return EIGHTBITDO_UNKNOWN
 
 
-def _sn30_devices(hid):
+def _is_gamepad(info) -> bool:
+    return info.get("usage_page") == 1 and info.get("usage") in (4, 5)  # joystick, game pad
+
+
+def _eightbitdo_devices(hid, tab=None):
+    """[(model name, device info)] of the connected 8BitDo pads, on one maker tab or all."""
     try:
-        infos = hid.enumerate(0, 0)  # every HID device: the SN30 shows up under several ids
+        infos = hid.enumerate(0, 0)  # every HID device: some pads use other makers' ids
     except Exception:
         return []
     seen, out = set(), []
     for d in infos or []:
-        path, name = d.get("path"), _sn30_name(d)
-        if path and name and path not in seen:
+        path, model = d.get("path"), eightbitdo_model(d)
+        if path and path not in seen and model and tab in (None, model[0]):
             seen.add(path)
-            out.append((name, d))
-    return out
+            out.append((model[1], d))
+    # Windows lists each part of a pad (game pad, keyboard, vendor data) as its own device:
+    # keep the game pad part where there is one.
+    pads = {name for name, d in out if _is_gamepad(d)}
+    return [(name, d) for name, d in out if name not in pads or _is_gamepad(d)]
 
 
-def sn30_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> SN30Status:
-    """Look for an 8BitDo SN30 and, for an SN30 Pro in enhanced mode, read its battery.
-    `hid` is the hidapi module (or a stand-in in the tests). Run it off the UI thread."""
-    hid = hid if hid is not None else _hid()
-    if hid is None:
-        return SN30Status(note="controller support (hidapi) not available")
-    devs = _sn30_devices(hid)
-    if not devs:
-        return SN30Status(note="not connected")
-    best = None
-    for name, info in devs:
-        bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
-        conn = {1: "USB", 2: "Bluetooth"}.get(bus, "")
-        st = SN30Status(connected=True, title=f"8BitDo {name}", connection=conn)
-        if info.get("product_id") not in SN30_PRODUCTS or info.get("vendor_id") != EIGHTBITDO_VID:
-            st.note = "no battery info in this mode"
-            best = best or st
-            continue
-        try:
-            dev = hid.device()
-            dev.open_path(info["path"])
-        except Exception:
-            st.note = "in use by another program"
-            best = best or st
-            continue
-        try:
+def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
+    """Fill in the battery of `st`, or its note when it can't be read."""
+    try:
+        dev = hid.device()
+        dev.open_path(info["path"])
+    except Exception:
+        st.note = "in use by another program"
+        return
+    try:
+        if how == "feature":
             try:
-                feat = dev.get_feature_report(SN30_FEATURE_ENHANCED, 64)
+                feat = dev.get_feature_report(EIGHTBITDO_FEATURE, 64)
             except Exception:
                 feat = None
             if not feat:
                 st.note = "needs newer controller firmware"
-            else:
-                for _ in range(reads):
-                    try:
-                        rep = dev.read(64, timeout_ms)
-                    except TypeError:  # very old hidapi: read(n) only
-                        rep = dev.read(64)
-                    got = sn30_battery_from_report(rep)
-                    if got:
-                        st.battery, st.charging, st.full = got
-                        if not st.connection:
-                            st.connection = "USB" if rep[0] == SN30_USB_REPORT else "Bluetooth"
-                        break
-                else:
-                    st.note = "no battery report"
-        except Exception as e:
-            st.note = f"read failed ({e.__class__.__name__})"
-        finally:
+                return
+        st.note = "no battery report"
+        for _ in range(reads):
             try:
-                dev.close()
-            except Exception:
-                pass
+                rep = dev.read(64, timeout_ms)
+            except TypeError:  # very old hidapi: read(n) only
+                rep = dev.read(64)
+            got = eightbitdo_battery_from_report(rep, how)
+            if got:
+                st.battery, st.charging, st.full = got
+                st.note = ""
+                if not st.connection and how == "feature":
+                    st.connection = "USB" if rep[0] == EIGHTBITDO_USB_REPORT else "Bluetooth"
+                return
+            if how == "size" and rep and len(rep) < EIGHTBITDO_FULL_REPORT:
+                st.note = "needs newer controller firmware"
+    except Exception as e:
+        st.note = f"read failed ({e.__class__.__name__})"
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+
+
+def eightbitdo_status(tab=None, hid=None, reads: int = 6,
+                      timeout_ms: int = 250) -> EightBitDoStatus:
+    """Look for an 8BitDo pad made for `tab`'s systems (None = any) and read its battery where the
+    pad reports it. With several, one with a battery reading wins and `more` counts the others.
+    `hid` is the hidapi module (or a stand-in in the tests). Run it off the UI thread."""
+    hid = hid if hid is not None else _hid()
+    if hid is None:
+        return EightBitDoStatus(note="controller support (hidapi) not available")
+    devs = _eightbitdo_devices(hid, tab)
+    if not devs:
+        return EightBitDoStatus(note="not connected")
+    best = None
+    for name, info in devs:
+        bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
+        st = EightBitDoStatus(connected=True, name=name, title=f"8BitDo {name}",
+                              connection={1: "USB", 2: "Bluetooth"}.get(bus, ""))
+        how = (EIGHTBITDO_BATTERY.get(info.get("product_id"))
+               if info.get("vendor_id") == EIGHTBITDO_VID else None)
+        if how:
+            _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms)
+        elif name in EIGHTBITDO_BATTERY_MODELS:
+            st.note = "no battery info in this mode"
+        else:
+            st.note = "battery not reported"
+        if best is None or st.battery is not None:
+            best = st
         if st.battery is not None:
-            return st
-        best = best or st
+            break
+    best.more = len({name for name, _d in devs}) - 1
     return best
 
 
-# Controller status labels on the maker tabs: (key, tab, title, check function).
-CONTROLLER_PADS = [
-    ("ds4", TAB_PS5_TOOLS, "PS4 controller", ds4_status),
-    ("sn30", TAB_SWITCH_TOOLS, "8BitDo SN30", sn30_status),
-]
+# Controller status labels on the maker tabs: (key, tab, title, check function). The All tab shows
+# any 8BitDo pad, since a tab without games can't be opened.
+CONTROLLER_PADS = [("ds4", TAB_PS5_TOOLS, "PS4 controller", ds4_status)] + [
+    (f"8bitdo-{t.lower()}", t, "8BitDo controller",
+     functools.partial(eightbitdo_status, None if t == TAB_ALL else t))
+    for t in TABS if t == TAB_ALL or t in {m[0] for m in EIGHTBITDO_MODELS}]
 PAD_REFRESH_MS = DS4_REFRESH_MS
 
 
@@ -5555,7 +5681,7 @@ def run_selftest_covers() -> int:
             print("covers: hidapi (hid) missing")
             return 1
         ds4_status(reads=1, timeout_ms=50)  # no controller on the build machine: must not raise
-        sn30_status(reads=1, timeout_ms=50)
+        eightbitdo_status(reads=1, timeout_ms=50)
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
@@ -6025,19 +6151,22 @@ class App(tk.Tk):
         self.exploit_dl_btn = ttk.Label(fbar, text="Download PS5 exploit host",
                                         style="CardLink.TLabel", cursor="hand2")
         self.exploit_dl_btn.bind("<Button-1>", lambda e: self.open_exploit_download())
-        # Controller status (CONTROLLER_PADS): PS4 controller on the Sony tab, 8BitDo SN30 on
-        # the Nintendo tab. Plugged in / paired, and its battery. Checked in the background every
+        # Controller status (CONTROLLER_PADS): PS4 controller on the Sony tab, 8BitDo pads on
+        # the tab of their system. Plugged in / paired, and its battery. Checked in the background every
         # PAD_REFRESH_MS while its tab is open; click the text to check now.
+        # They get a line of their own: the filter row is full on the Nintendo and Sony tabs.
+        self.pad_row = ttk.Frame(main, style="Card.TFrame")
         self.pad_vars, self.pad_lbls, self._pad_busy, self._pad_job = {}, {}, set(), {}
         for key, _tab, title, _fn in CONTROLLER_PADS:
             self.pad_vars[key] = tk.StringVar(value=f"{title}: checking...")
-            lbl = ttk.Label(fbar, textvariable=self.pad_vars[key], style="CardMuted.TLabel",
+            lbl = ttk.Label(self.pad_row, textvariable=self.pad_vars[key], style="CardMuted.TLabel",
                             cursor="hand2")
             lbl.bind("<Button-1>", lambda e, k=key: self.refresh_pad(k, force=True))
             self.pad_lbls[key] = lbl
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
+        self.list_wrap = wrap
         self.tree = ttk.Treeview(wrap, columns=list(COLUMNS), show="headings", selectmode="extended")
         for cid, (title, width, stretch, anchor) in COLUMNS.items():
             self.tree.heading(cid, text=title, command=lambda c=cid: self.sort_by(c))
@@ -7158,11 +7287,15 @@ class App(tk.Tk):
                 self.ps5u_btn.pack_forget()
                 self.exploit_btn.pack_forget()
                 self.exploit_dl_btn.pack_forget()
+        if any(tab == name for _k, tab, _t, _f in CONTROLLER_PADS):
+            self.pad_row.pack(fill="x", pady=(0, 8), before=self.list_wrap)
+        else:
+            self.pad_row.pack_forget()
         for key, tab, _title, _fn in CONTROLLER_PADS:
             lbl = self.pad_lbls[key]
             if (name == tab) != bool(lbl.winfo_manager()):
                 if name == tab:
-                    lbl.pack(side="left", padx=(16, 0))
+                    lbl.pack(side="left", padx=(0, 24))
                     self.refresh_pad(key, force=True)
                 else:
                     lbl.pack_forget()
@@ -7974,7 +8107,7 @@ class App(tk.Tk):
                          args=(plan, opts.get("mode", "move"), self.q, self.cancel),
                          daemon=True).start()
 
-    # ---- Controller status (Sony / Nintendo tabs) ------------------------------------------
+    # ---- Controller status (maker tabs) ----------------------------------------------------
     def refresh_pad(self, key, force=False):
         """Check one CONTROLLER_PADS controller in a worker thread (opening HID devices can take
         a moment) and show the result; repeats every PAD_REFRESH_MS while its tab is shown."""
