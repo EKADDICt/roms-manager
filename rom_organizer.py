@@ -60,6 +60,8 @@ What it does
     roms-manager only starts it with its documented options, bundling no code.
   * Sony tab: shows whether a PS4 controller (DualShock 4) is plugged in over
     USB or paired over Bluetooth, and its battery %, read through hidapi.
+  * Nintendo tab: the same for an 8BitDo SN30 (battery on an SN30 Pro in D-input
+    mode with current firmware; connection only otherwise).
 """
 from __future__ import annotations
 
@@ -5251,7 +5253,8 @@ DS4_REFRESH_MS = 10_000  # Sony tab: check again every 10 s
 
 
 @dataclass
-class DS4Status:
+class ControllerStatus:
+    """What one controller check found; label() is the text shown on the maker tab."""
     connected: bool = False
     name: str = ""
     connection: str = ""          # "USB" / "Bluetooth" / "" (unknown)
@@ -5259,16 +5262,35 @@ class DS4Status:
     charging: bool = False
     full: bool = False
     note: str = ""                # why the battery is unknown, or why nothing was found
+    title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30"
 
     def label(self) -> str:
+        t = self.title
         if not self.connected:
-            return f"PS4 controller: {self.note or 'not connected'}"
+            return f"{t}: {self.note or 'not connected'}"
         via = f" ({self.connection})" if self.connection else ""
         if self.battery is None:
-            return f"PS4 controller: connected{via}, battery unknown" + (
+            return f"{t}: connected{via}, battery unknown" + (
                 f" - {self.note}" if self.note else "")
         state = " - full" if self.full else " - charging" if self.charging else ""
-        return f"PS4 controller: connected{via}, battery {self.battery}%{state}"
+        return f"{t}: connected{via}, battery {self.battery}%{state}"
+
+    def short(self) -> str:
+        """The label on the tab's filter row, which has little room: "8BitDo SN30 Pro: USB,
+        55% charging", "PS4 controller: Bluetooth, in use by another program"."""
+        t = self.title
+        if not self.connected:
+            return f"{t}: {self.note or 'not connected'}"
+        via = self.connection or "connected"
+        if self.battery is None:
+            return f"{t}: {via}, {self.note or 'battery unknown'}"
+        state = " full" if self.full else " charging" if self.charging else ""
+        return f"{t}: {via}, {self.battery}%{state}"
+
+
+@dataclass
+class DS4Status(ControllerStatus):
+    title: str = "PS4 controller"
 
 
 def _hid():
@@ -5372,6 +5394,136 @@ def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
     return best
 
 
+# ---- 8BitDo SN30 status -------------------------------------------------------------------
+# SN30 Pro (and other SN30 pads) on the Nintendo tab: connected or not, and the battery where the
+# pad reports it. Same hidapi route as the DS4. Battery comes from the SN30 Pro's "enhanced"
+# report (current firmware, D-input mode: hold B + Start to turn on), read the way SDL's
+# hidapi_8bitdo driver reads it: feature report 0x06 answers when enhanced mode is there, then
+# input report 0x04 (USB) / 0x01 (Bluetooth) byte 14 = bit 7 charging + 7-bit percent (100 =
+# charged). Other SN30 models, other modes and old firmware: connection only.
+EIGHTBITDO_VID = 0x2DC8
+SN30_PRODUCTS = {0x6001: "SN30 Pro", 0x6101: "SN30 Pro"}  # D-input mode (USB / Bluetooth ids)
+SN30_FEATURE_ENHANCED = 0x06
+SN30_USB_REPORT, SN30_BT_REPORT = 0x04, 0x01
+SN30_BATTERY = 14
+
+
+@dataclass
+class SN30Status(ControllerStatus):
+    title: str = "8BitDo SN30"
+
+
+def sn30_battery_from_report(report) -> tuple[int, bool, bool] | None:
+    """(percent, charging, full) from one SN30 Pro enhanced input report, report id first.
+    None for any other report (old 9-byte firmware report, 0x03 report, a too-short read)."""
+    data = bytes(report or b"")
+    if len(data) <= SN30_BATTERY or data[0] not in (SN30_USB_REPORT, SN30_BT_REPORT):
+        return None
+    b = data[SN30_BATTERY]
+    charging, level = bool(b & 0x80), b & 0x7F
+    if level > 100:  # not a battery value: treat the report as unreadable
+        return None
+    full = level == 100
+    return level, charging and not full, full
+
+
+def _sn30_name(info) -> str:
+    """The pad's name for the label ("SN30 Pro", "SN30 Pro+", ...), or "" when this HID device
+    is not an SN30. Known 8BitDo ids first, then any device whose name says 8BitDo + SN30
+    (other SN30 models and modes, whose ids aren't documented)."""
+    vid, pid = info.get("vendor_id", 0), info.get("product_id", 0)
+    prod = (info.get("product_string") or "").strip()
+    maker = (info.get("manufacturer_string") or "").strip()
+    text = f"{maker} {prod}".lower()
+    i = prod.lower().find("sn30")
+    if vid == EIGHTBITDO_VID and pid in SN30_PRODUCTS:
+        return prod[i:].strip() if i >= 0 else SN30_PRODUCTS[pid]
+    if "sn30" in text and (vid == EIGHTBITDO_VID or "8bitdo" in text):
+        return prod[i:].strip() if i >= 0 else "SN30"
+    return ""
+
+
+def _sn30_devices(hid):
+    try:
+        infos = hid.enumerate(0, 0)  # every HID device: the SN30 shows up under several ids
+    except Exception:
+        return []
+    seen, out = set(), []
+    for d in infos or []:
+        path, name = d.get("path"), _sn30_name(d)
+        if path and name and path not in seen:
+            seen.add(path)
+            out.append((name, d))
+    return out
+
+
+def sn30_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> SN30Status:
+    """Look for an 8BitDo SN30 and, for an SN30 Pro in enhanced mode, read its battery.
+    `hid` is the hidapi module (or a stand-in in the tests). Run it off the UI thread."""
+    hid = hid if hid is not None else _hid()
+    if hid is None:
+        return SN30Status(note="controller support (hidapi) not available")
+    devs = _sn30_devices(hid)
+    if not devs:
+        return SN30Status(note="not connected")
+    best = None
+    for name, info in devs:
+        bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
+        conn = {1: "USB", 2: "Bluetooth"}.get(bus, "")
+        st = SN30Status(connected=True, title=f"8BitDo {name}", connection=conn)
+        if info.get("product_id") not in SN30_PRODUCTS or info.get("vendor_id") != EIGHTBITDO_VID:
+            st.note = "no battery info in this mode"
+            best = best or st
+            continue
+        try:
+            dev = hid.device()
+            dev.open_path(info["path"])
+        except Exception:
+            st.note = "in use by another program"
+            best = best or st
+            continue
+        try:
+            try:
+                feat = dev.get_feature_report(SN30_FEATURE_ENHANCED, 64)
+            except Exception:
+                feat = None
+            if not feat:
+                st.note = "needs newer controller firmware"
+            else:
+                for _ in range(reads):
+                    try:
+                        rep = dev.read(64, timeout_ms)
+                    except TypeError:  # very old hidapi: read(n) only
+                        rep = dev.read(64)
+                    got = sn30_battery_from_report(rep)
+                    if got:
+                        st.battery, st.charging, st.full = got
+                        if not st.connection:
+                            st.connection = "USB" if rep[0] == SN30_USB_REPORT else "Bluetooth"
+                        break
+                else:
+                    st.note = "no battery report"
+        except Exception as e:
+            st.note = f"read failed ({e.__class__.__name__})"
+        finally:
+            try:
+                dev.close()
+            except Exception:
+                pass
+        if st.battery is not None:
+            return st
+        best = best or st
+    return best
+
+
+# Controller status labels on the maker tabs: (key, tab, title, check function).
+CONTROLLER_PADS = [
+    ("ds4", TAB_PS5_TOOLS, "PS4 controller", ds4_status),
+    ("sn30", TAB_SWITCH_TOOLS, "8BitDo SN30", sn30_status),
+]
+PAD_REFRESH_MS = DS4_REFRESH_MS
+
+
 def run_selftest_covers() -> int:
     """`<exe> --selftest-covers`: Pillow is bundled and can read, shrink and show a cover
     (used by the build check). Exit 0 when it works."""
@@ -5403,6 +5555,7 @@ def run_selftest_covers() -> int:
             print("covers: hidapi (hid) missing")
             return 1
         ds4_status(reads=1, timeout_ms=50)  # no controller on the build machine: must not raise
+        sn30_status(reads=1, timeout_ms=50)
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
@@ -5857,15 +6010,16 @@ class App(tk.Tk):
         self.exploit_dl_btn = ttk.Label(fbar, text="Download PS5 exploit host",
                                         style="CardLink.TLabel", cursor="hand2")
         self.exploit_dl_btn.bind("<Button-1>", lambda e: self.open_exploit_download())
-        # Sony tab: is a PS4 controller (DualShock 4) plugged in / paired, and its battery.
-        # Checked in the background every DS4_REFRESH_MS while the Sony tab is open; click it
-        # to check now.
-        self.ds4_var = tk.StringVar(value="PS4 controller: checking...")
-        self.ds4_lbl = ttk.Label(fbar, textvariable=self.ds4_var, style="CardMuted.TLabel",
-                                 cursor="hand2")
-        self.ds4_lbl.bind("<Button-1>", lambda e: self.refresh_ds4(force=True))
-        self._ds4_busy = False
-        self._ds4_job = None
+        # Controller status (CONTROLLER_PADS): PS4 controller on the Sony tab, 8BitDo SN30 on
+        # the Nintendo tab. Plugged in / paired, and its battery. Checked in the background every
+        # PAD_REFRESH_MS while its tab is open; click the text to check now.
+        self.pad_vars, self.pad_lbls, self._pad_busy, self._pad_job = {}, {}, set(), {}
+        for key, _tab, title, _fn in CONTROLLER_PADS:
+            self.pad_vars[key] = tk.StringVar(value=f"{title}: checking...")
+            lbl = ttk.Label(fbar, textvariable=self.pad_vars[key], style="CardMuted.TLabel",
+                            cursor="hand2")
+            lbl.bind("<Button-1>", lambda e, k=key: self.refresh_pad(k, force=True))
+            self.pad_lbls[key] = lbl
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
@@ -6985,13 +7139,18 @@ class App(tk.Tk):
                 self.ps5u_btn.pack(side="left", padx=(16, 0))
                 self.exploit_btn.pack(side="left", padx=(8, 0))
                 self.exploit_dl_btn.pack(side="left", padx=(16, 0))
-                self.ds4_lbl.pack(side="left", padx=(16, 0))
-                self.refresh_ds4(force=True)
             else:
                 self.ps5u_btn.pack_forget()
                 self.exploit_btn.pack_forget()
                 self.exploit_dl_btn.pack_forget()
-                self.ds4_lbl.pack_forget()
+        for key, tab, _title, _fn in CONTROLLER_PADS:
+            lbl = self.pad_lbls[key]
+            if (name == tab) != bool(lbl.winfo_manager()):
+                if name == tab:
+                    lbl.pack(side="left", padx=(16, 0))
+                    self.refresh_pad(key, force=True)
+                else:
+                    lbl.pack_forget()
 
     def _update_sidebar(self, tabs=True):
         self._update_ps_row()
@@ -7774,30 +7933,33 @@ class App(tk.Tk):
                          args=(plan, opts.get("mode", "move"), self.q, self.cancel),
                          daemon=True).start()
 
-    # ---- PS4 controller status (Sony tab) -------------------------------------------------
-    def refresh_ds4(self, force=False):
-        """Check the DualShock 4 in a worker thread (opening HID devices can take a moment) and
-        show the result; repeats every DS4_REFRESH_MS while the Sony tab is shown."""
-        if self._ds4_job is not None:
+    # ---- Controller status (Sony / Nintendo tabs) ------------------------------------------
+    def refresh_pad(self, key, force=False):
+        """Check one CONTROLLER_PADS controller in a worker thread (opening HID devices can take
+        a moment) and show the result; repeats every PAD_REFRESH_MS while its tab is shown."""
+        _k, _tab, title, fn = next(p for p in CONTROLLER_PADS if p[0] == key)
+        lbl, var = self.pad_lbls[key], self.pad_vars[key]
+        job = self._pad_job.pop(key, None)
+        if job is not None:
             try:
-                self.after_cancel(self._ds4_job)
+                self.after_cancel(job)
             except Exception:
                 pass
-            self._ds4_job = None
-        if not self.ds4_lbl.winfo_manager():
-            return  # Sony tab closed: stop checking
-        if self._ds4_busy:
+        if not lbl.winfo_manager():
+            return  # its tab is closed: stop checking
+        if key in self._pad_busy:
             return
-        self._ds4_busy = True
-        if force and not self.ds4_var.get().startswith("PS4 controller: connected"):
-            self.ds4_var.set("PS4 controller: checking...")
+        self._pad_busy.add(key)
+        if force and ": connected" not in var.get():
+            var.set(f"{title}: checking...")
         box = []
 
         def work():
             try:
-                box.append(ds4_status())
+                box.append(fn())
             except Exception as e:  # never let the check take the app down
-                box.append(DS4Status(note=f"check failed ({e.__class__.__name__})"))
+                box.append(ControllerStatus(title=title,
+                                            note=f"check failed ({e.__class__.__name__})"))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -7805,10 +7967,10 @@ class App(tk.Tk):
             if not box:
                 self.after(150, wait)
                 return
-            self._ds4_busy = False
-            self.ds4_var.set(box[0].label())
-            if self.ds4_lbl.winfo_manager():
-                self._ds4_job = self.after(DS4_REFRESH_MS, self.refresh_ds4)
+            self._pad_busy.discard(key)
+            var.set(box[0].short())
+            if lbl.winfo_manager():
+                self._pad_job[key] = self.after(PAD_REFRESH_MS, lambda: self.refresh_pad(key))
 
         self.after(150, wait)
 
