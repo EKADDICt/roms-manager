@@ -102,6 +102,10 @@ ck("every model's tab exists", {m[0] for m in ro.EIGHTBITDO_MODELS} <= set(ro.TA
 ck("battery ids are known models", set(ro.EIGHTBITDO_BATTERY) <= set(ids))
 
 # ---- device lookup with a fake hidapi
+def first(tab, hid, **kw):  # the first 8BitDo pad found, or a "not connected" status
+    found = ro.eightbitdo_statuses(hid, tab, **kw)
+    return found[0] if found else ro.EightBitDoStatus()
+
 class FakeDev:
     def __init__(self, hid): self.hid = hid
     def open_path(self, p):
@@ -127,13 +131,13 @@ def dev(pid=0x6001, vid=0x2DC8, name="8BitDo SN30 Pro", bus=None, path=b"p1"):
     if bus is not None: d["bus_type"] = bus
     return d
 
-s = ro.eightbitdo_status("Nintendo", FakeHid([]))
+s = first("Nintendo", FakeHid([]))
 ck("nothing plugged in", not s.connected and s.label() == "8BitDo controller: not connected", s.label())
-s = ro.eightbitdo_status("Nintendo", FakeHid([dev(0x09CC, 0x054C, "Wireless Controller")]))
+s = first("Nintendo", FakeHid([dev(0x09CC, 0x054C, "Wireless Controller")]))
 ck("only a DS4: not connected", not s.connected)
 
 h = FakeHid([dev(bus=1)], [[0x04] + [0] * 5, usb(0x80 | 55)])
-s = ro.eightbitdo_status("Nintendo", h)
+s = first("Nintendo", h)
 ck("all devices enumerated", h.enum_args == [(0, 0)], h.enum_args)
 ck("USB SN30 Pro: 55% charging", (s.connected, s.connection, s.battery, s.charging) == (True, "USB", 55, True), s)
 ck("enhanced feature 0x06 asked", h.features == [0x06], h.features)
@@ -141,60 +145,54 @@ ck("label", s.label() == "8BitDo SN30 Pro: connected (USB), battery 55% - chargi
 ck("device closed", h.closed == 1)
 
 h = FakeHid([dev(0x6101)], [bt(81)])
-s = ro.eightbitdo_status("Nintendo", h)
+s = first("Nintendo", h)
 ck("BT (bus unknown) from report id", (s.connection, s.battery) == ("Bluetooth", 81), s)
 ck("BT label", s.label() == "8BitDo SN30 Pro: connected (Bluetooth), battery 81%", s.label())
 
-s = ro.eightbitdo_status("Nintendo", FakeHid([dev(bus=1)], [usb(100)]))
+s = first("Nintendo", FakeHid([dev(bus=1)], [usb(100)]))
 ck("full", s.label().endswith("battery 100% - full"), s.label())
 
 h = FakeHid([dev(bus=2)], [[0x01] + [0] * 8] * 5, enhanced=False)
-s = ro.eightbitdo_status("Nintendo", h)
+s = first("Nintendo", h)
 ck("old firmware: connected, battery unknown, says firmware", s.connected and s.battery is None
    and "firmware" in s.label() and "Bluetooth" in s.label(), s.label())
 
-s = ro.eightbitdo_status("Nintendo", FakeHid([dev(bus=1)], [[]] * 10), reads=3)
+s = first("Nintendo", FakeHid([dev(bus=1)], [[]] * 10), reads=3)
 ck("no reports: battery unknown", s.connected and "no battery report" in s.label(), s.label())
 
-s = ro.eightbitdo_status("Nintendo", FakeHid([dev(bus=1)], busy=True))
+s = first("Nintendo", FakeHid([dev(bus=1)], busy=True))
 ck("held by another program", s.connected and "in use by another program" in s.label(), s.label())
 
 h = FakeHid([dev(0x2009, 0x057E, "8BitDo SN30 Pro", bus=2)])
-s = ro.eightbitdo_status("Nintendo", h)
+s = first("Nintendo", h)
 ck("Switch-mode SN30 by name: connection only, not opened", s.connected and s.battery is None
-   and h.opened == [] and "no battery info in this mode" in s.label(), s.label())
-
-h = FakeHid([dev(0x6002, name="8BitDo SN30 Pro+", path=b"a"), dev(path=b"b", bus=1)], [usb(30)])
-s = ro.eightbitdo_status("Nintendo", h)
-ck("two pads: the one with a battery wins", s.title == "8BitDo SN30 Pro" and s.battery == 30
-   and h.opened == [b"b"], s)
+   and h.opened == [] and "no battery info in Switch mode" in s.label(), s.label())
 
 h = FakeHid([dev(0x5006, name="8BitDo M30 gamepad", bus=2)])
-s = ro.eightbitdo_status("Sega", h)
+s = first("Sega", h)
 ck("M30 on Sega: connection only, not opened", s.short() == "8BitDo M30: Bluetooth, battery not reported" and h.opened == [], s.short())
-ck("M30 not on Nintendo", not ro.eightbitdo_status("Nintendo", h).connected)
-ck("M30 on All", ro.eightbitdo_status(None, h).connected)
-s = ro.eightbitdo_status(None, FakeHid([dev(0x5006, name="8BitDo M30 gamepad", path=b"a"), dev(path=b"b", bus=1)], [usb(30)]))
-ck("All tab, two models", s.short() == "8BitDo SN30 Pro: USB, 30% (+1 more)", s.short())
+ck("M30 not on Nintendo", not first("Nintendo", h).connected)
+ck("M30 on All", first(None, h).connected)
 for pid, name in ((0x6003, "Pro 2"), (0x6009, "Pro 3"), (0x6000, "SF30 Pro")):
-    s = ro.eightbitdo_status("Nintendo", FakeHid([dev(pid, name="", bus=1)], [usb(44)]))
+    s = first("Nintendo", FakeHid([dev(pid, name="", bus=1)], [usb(44)]))
     ck(f"{name} battery", s.short() == f"8BitDo {name}: USB, 44%", s.short())
 h = FakeHid([dev(0x6012, name="", bus=2)], [rep(1, 0, 12), rep(1, 66)], enhanced=False)
-s = ro.eightbitdo_status("Nintendo", h)
+s = first("Nintendo", h)
 ck("Ultimate 2 battery, no feature report asked", s.short() == "8BitDo Ultimate 2: Bluetooth, 66%" and h.features == [], s.short())
-s = ro.eightbitdo_status("Nintendo", FakeHid([dev(0x6012, name="", bus=2)], [rep(1, 0, 12)] * 6))
+s = first("Nintendo", FakeHid([dev(0x6012, name="", bus=2)], [rep(1, 0, 12)] * 6))
 ck("Ultimate 2 old firmware", s.note == "needs newer controller firmware" and h.closed == 1, s)
-s = ro.eightbitdo_status("Other", FakeHid([dev(0x202F, name="", bus=2)], [rep(3, 0x80 | 20)], enhanced=False))
+s = first("Other", FakeHid([dev(0x202F, name="", bus=2)], [rep(3, 0x80 | 20)], enhanced=False))
 ck("Ultimate 3 battery on Other", s.short() == "8BitDo Ultimate 3 for Xbox: Bluetooth, 20% charging", s.short())
 parts = [dict(dev(path=b"kbd", bus=1), usage_page=1, usage=6), dict(dev(path=b"pad", bus=1), usage_page=1, usage=5)]
 h = FakeHid(parts, [usb(12)])
-s = ro.eightbitdo_status("Nintendo", h)
-ck("one pad in several parts: game pad part read, counted once", h.opened == [b"pad"] and s.battery == 12 and s.more == 0, s)
+s = first("Nintendo", h)
+ck("one pad in several parts: game pad part read, counted once", h.opened == [b"pad"] and s.battery == 12
+   and len(ro.eightbitdo_statuses(FakeHid(parts, [usb(12)]))) == 1, s)
 
 class Broken:
     def enumerate(self, *a): raise OSError("boom")
-ck("enumerate errors: not connected, no crash", not ro.eightbitdo_status("Nintendo", Broken()).connected)
-ck("no hidapi: says so", "hidapi" in ro.eightbitdo_status(hid=None).label() if ro._hid() is None else True)
+ck("enumerate errors: not connected, no crash", not first("Nintendo", Broken()).connected)
+ck("no hidapi: says so", "hidapi" in ro.controller_statuses("Nintendo")[0].label() if ro._hid() is None else True)
 
 # ---- short label (the filter row)
 S = ro.EightBitDoStatus
@@ -207,12 +205,9 @@ ck("short: unknown with note", S(connected=True, title="8BitDo SN30 Pro", note="
 ck("short: not connected", S().short() == "8BitDo controller: not connected")
 ck("short: DS4", ro.DS4Status(connected=True, connection="USB", battery=70).short() == "PS4 controller: USB, 70%")
 
-# ---- registry
-tabs = {t: k for k, t, _n, _fn in ro.CONTROLLER_PADS if k != "ds4"}
-ck("an 8BitDo label on each system tab with a pad, and on All",
-   set(tabs) == {"All", "Nintendo", "Sony", "Sega", "NEC", "SNK", "Arcade", "Other"}, tabs)
-ck("keys are unique", len({p[0] for p in ro.CONTROLLER_PADS}) == len(ro.CONTROLLER_PADS))
-ck("DS4 label unchanged", ro.DS4Status().label() == "PS4 controller: not connected")
+# ---- which tabs show controllers
+ck("8BitDo on each system tab with a pad, and on All",
+   set(ro.PAD_TABS) == {"All", "Nintendo", "Sony", "Sega", "NEC", "SNK", "Arcade", "Other"}, ro.PAD_TABS)
 
 print("FAILURES:", f)
 sys.exit(1 if f else 0)

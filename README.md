@@ -57,9 +57,10 @@ switch to the renamed build.
   NxFileViewer, and sort to a `/Games` folder on an Atmosphere SD card.
 - **PlayStation tools.** Read PS3 / PS4 / PS5 / PSP / Vita `.pkg` details, rename packages, send
   PS4 / PS5 packages to a jailbroken PS5 with PS5Upload, build a package from a game folder,
-  launch a PS4 / PS5 exploit host, and see whether a PS4 controller is plugged in and its battery.
-- **Controller status.** Each maker tab shows whether an 8BitDo controller styled on its systems is
-  connected (M30 on Sega, NEOGEO on SNK...), with the battery on the models that report it.
+  launch a PS4 / PS5 exploit host, and see the PS4 controllers that are plugged in and their battery.
+- **Controller status.** Every connected PS4 and 8BitDo controller at once, each with its own
+  connection and battery. All of them on the **All** tab, and each on the tab of its system (PS4 on
+  Sony, SN30 on Nintendo, M30 on Sega...).
 - **Arcade sorting.** Sort MAME / FBNeo sets by category, working status, clones and non-games,
   using your own catver.ini and DAT.
 - **Game covers.** Your own image, one next to the ROM, the icon inside a Switch or PS4 / PS5
@@ -461,6 +462,8 @@ wireless adapter) is connected to this computer, and its battery, for example
 - **USB and Bluetooth.** Over Bluetooth the controller must already be paired in Windows.
 - **Battery** is shown in steps of 10%, as the controller reports it, with "charging" or "full"
   while the cable is plugged in.
+- **Several at once:** each one is listed, numbered `#1`, `#2`... A paired controller that is also
+  on its USB cable counts once. The **All** tab lists them next to the 8BitDo ones.
 - **Refresh.** It is checked when you open the Sony tab and every 10 seconds while it stays open.
   Click the text to check right away.
 - **"in use by another program"** means another app (DS4Windows, Steam, a game) has the
@@ -492,11 +495,22 @@ right away, read only.
   with 8BitDo's software). The other models show "battery not reported".
 - **USB** also means a 2.4G receiver. A receiver left plugged in can show as connected while its
   controller is off.
-- **Some modes can't be recognised.** In X-input or Switch mode many of these pads present
-  themselves as a plain Xbox 360 or Switch Pro controller, with no 8BitDo name. They then show as
-  "not connected". In macOS mode a pad can present itself as a PS4 controller and show up as one on
-  the Sony tab. D-input mode (usually **B + Start**, or the mode switch) is the most reliable.
-- **Several at once:** one is shown, with "(+1 more)" for the others.
+- **Several at once:** each one is listed with its own connection and battery. Identical models are
+  numbered: `8BitDo SN30 Pro #1`, `8BitDo SN30 Pro #2`.
+- **Modes.** D-input mode (usually **B + Start**, or the mode switch) works best and is the only one
+  that gives the SN30 Pro's battery. In the other modes the controller poses as another brand's:
+
+  | Mode | Bluetooth (Windows) | USB |
+  |---|---|---|
+  | D-input | model and battery | model and battery |
+  | X-input | model, from the name it was paired with | model only if its USB name says 8BitDo |
+  | Switch | "8BitDo controller", on the Nintendo tab | not recognised |
+  | macOS | "8BitDo controller", on the Nintendo tab | shows as a PS4 controller |
+
+  Over Bluetooth it is recognised by its address, which starts with 8BitDo's own prefix (E4:17:D8).
+- **Not listed, or under the wrong name?** Click **Copy details** at the right of the controller line
+  and paste the text in an issue. It lists the ids and names of the connected game controllers,
+  without serial numbers or full Bluetooth addresses.
 - Keyboards, mice, USB adapters and retro receivers are ignored.
 
 ## Settings and files it creates
@@ -585,8 +599,9 @@ app and runs `tests/smoke_exe.py` on the result.
   Linux kernel, fwupd, SDL_GameControllerDB and game-devices-udev; they are second-hand, since 8BitDo
   publishes no list. The battery byte follows SDL's 8BitDo driver (`SDL_hidapi_8bitdo.c`). No id was
   found for the Arcade Controller, PCE / TG16, GC, Lite, FlipPad, Ultimate 3C, Ultimate 3E and Lite SE
-  for Xbox: those are found only if the name they report matches. The tests use made-up reports and
-  device lists.
+  for Xbox: those are found only if the name they report matches. Recognising an SN30 in X-input, Switch and
+  macOS mode relies on user reports of what Windows shows and on 8BitDo's registered address prefix.
+  The tests use made-up reports and device lists, also for several controllers at once.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
