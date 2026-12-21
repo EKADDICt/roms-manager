@@ -28,7 +28,7 @@ switch to the renamed build.
 - [Send to PS5 (PS5Upload)](#send-to-ps5-ps5upload)
 - [PS4 / PS5 exploit host](#ps4--ps5-exploit-host)
 - [PS4 controller status](#ps4-controller-status)
-- [8BitDo SN30 status](#8bitdo-sn30-status)
+- [8BitDo controller status](#8bitdo-controller-status)
 - [Game covers](#game-covers)
 - [Settings and files it creates](#settings-and-files-it-creates)
 - [Antivirus warnings and checksums](#antivirus-warnings-and-checksums)
@@ -58,8 +58,8 @@ switch to the renamed build.
 - **PlayStation tools.** Read PS3 / PS4 / PS5 / PSP / Vita `.pkg` details, rename packages, send
   PS4 / PS5 packages to a jailbroken PS5 with PS5Upload, build a package from a game folder,
   launch a PS4 / PS5 exploit host, and see whether a PS4 controller is plugged in and its battery.
-- **Controller status.** The Nintendo tab shows whether an 8BitDo SN30 is connected, with the
-  SN30 Pro's battery when it reports it.
+- **Controller status.** Each maker tab shows whether an 8BitDo controller styled on its systems is
+  connected (M30 on Sega, NEOGEO on SNK...), with the battery on the models that report it.
 - **Arcade sorting.** Sort MAME / FBNeo sets by category, working status, clones and non-games,
   using your own catver.ini and DAT.
 - **Game covers.** Your own image, one next to the ROM, the icon inside a Switch or PS4 / PS5
@@ -206,7 +206,7 @@ python rom_organizer.py
 - Optional extras:
   - `pip install nsz` for the Switch tools and Switch icons (it also installs pycryptodome).
   - `pip install pillow` for JPG covers and cover resizing (PNG and GIF covers work without it).
-  - `pip install hidapi` for the controller status (PS4 controller on the Sony tab, 8BitDo SN30 on the Nintendo tab).
+  - `pip install hidapi` for the controller status (PS4 controller on the Sony tab, 8BitDo controllers on the tab of their system).
   - `pip install py7zr`, or a 7-Zip install, for `.7z`. `.rar` needs 7-Zip or unrar.
 
 ---
@@ -468,54 +468,36 @@ wireless adapter) is connected to this computer, and its battery, for example
 - It reads the controller's own status report through [hidapi](https://github.com/trezor/cython-hidapi)
   and only reads: it never sends anything that changes the controller.
 
-## 8BitDo SN30 status
-The Nintendo tab shows whether an 8BitDo SN30 controller is connected to this computer, for
-example `8BitDo SN30 Pro: Bluetooth, 81%`. It works like the PS4 controller status: checked when
-you open the tab and every 10 seconds, click the text to check right away, read only.
-- **Battery: SN30 Pro only, in D-input mode, with current firmware.** Turn the pad on with
-  **B + Start** (D-input). The battery is read from the pad's extended status report, the same
-  one SDL reads; older firmware doesn't send it, and the label then says
-  "needs newer controller firmware" (update it with 8BitDo's Firmware Updater).
-- **Other SN30 models and modes: connection only.** The original SN30, SN30 Pro+, the 2.4G
-  versions, and an SN30 Pro in Switch or macOS mode are found by the name they report
-  ("8BitDo SN30 ...") and shown as connected, without a battery.
-- **Not found in X-input mode.** In X-input mode (**X + Start**) the pad presents itself as a
-  plain Xbox 360 controller, with no 8BitDo name, so it can't be told apart and shows as
-  "not connected". Windows doesn't give a battery level for wired or 8BitDo X-input pads either.
+## 8BitDo controller status
+Each 8BitDo controller shows on the tab of the system it is styled on, for example
+`8BitDo SN30 Pro: Bluetooth, 81%`. The **All** tab shows any of them. It works like the PS4
+controller status: checked when you open the tab and every 10 seconds, click the text to check
+right away, read only.
 
-Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
-1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
-2. **An image next to the ROM** with the same name (`Game (USA).png`), or in a `covers`,
-   `boxart`, `Named_Boxarts`, `images` or `media/covers` folder beside it.
-3. **The icon inside the file:**
-   - PS4 / PS5: the `icon0.png` stored in the clear in the package.
-   - Switch NSP / NSZ / XCI / XCZ: the game's own icon and title, read from its Control NCA with
-     your `prod.keys`. nsz never compresses that small part, so `.nsz` / `.xcz` need no
-     decompression. eShop dumps need their `.tik`.
-4. **Online, only if you turn on Settings > Look up covers online** (off by default): box art from
-   [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails), the free
-   community set that RetroArch uses.
-   - Matching is by name. Tags, accents, "The", punctuation and scene-style names are ignored,
-     and sequel numbers must match.
-   - Images come from raw.githubusercontent.com, or from thumbnails.libretro.com when GitHub
-     can't be reached.
-   - Each request times out after 8 s. With no internet the panel says "offline".
+| Tab | Controllers |
+|---|---|
+| Nintendo | N30, F30, SN30, SF30 and their Pro versions, SN30 Pro+, N30 Pro 2, 64, GC, the NES / SNES / N64 / GameCube mod kits, and the Switch / PC pads: Pro 2, Pro 3, Ultimate (all non-Xbox versions), Lite, Lite 2, Lite SE, Micro, Zero, Zero 2, FlipPad |
+| Sega | M30 (including the Xbox version), Mega Drive and Saturn mod kits |
+| Sony | PlayStation mod kit (P30) |
+| NEC | PCE / TG16 |
+| SNK | NEOGEO |
+| Arcade | Arcade Stick, Arcade Controller, F30 / N30 Arcade |
+| Other | Xbox versions of the Ultimate, Pro 2 and Lite SE, and any 8BitDo pad newer than this list |
 
-Cover tools: **Find cover** under the picture, and the rest in the **More** menu beside it
-(also in the list's right-click menu).
-- **Find cover** looks again for one game.
-- **Search cover...** lists the closest libretro names to pick from, or tries a name you type.
-- **Set from file...** uses an image of your own.
-- **Remove cover** forgets a cover.
-- **Covers for the whole list** fetches covers for all listed games, then shows the games still missing
-  one, grouped by system.
-- The panel always says why a game has no cover.
+8BitDo makes no Atari or Commodore controller, so those tabs show none.
 
-There is no online source for arcade, Neo Geo, or PS4 / PS5 / Switch box art (only the icons
-inside the files), so use local images or **Set from file** for those. **No cover art ships with
-the app.**
-
----
+- **Battery** is shown for these models only: SN30 Pro, SF30 Pro, Pro 2 and Pro 3 in D-input mode,
+  Ultimate 2 and Ultimate 3C+ in D-input / Bluetooth mode, and Ultimate 3 for Xbox in Bluetooth
+  mode. "needs newer controller firmware" means the pad's firmware doesn't send it yet (update it
+  with 8BitDo's software). The other models show "battery not reported".
+- **USB** also means a 2.4G receiver. A receiver left plugged in can show as connected while its
+  controller is off.
+- **Some modes can't be recognised.** In X-input or Switch mode many of these pads present
+  themselves as a plain Xbox 360 or Switch Pro controller, with no 8BitDo name. They then show as
+  "not connected". In macOS mode a pad can present itself as a PS4 controller and show up as one on
+  the Sony tab. D-input mode (usually **B + Start**, or the mode switch) is the most reliable.
+- **Several at once:** one is shown, with "(+1 more)" for the others.
+- Keyboards, mice, USB adapters and retro receivers are ignored.
 
 ## Settings and files it creates
 | Path | What |
@@ -599,9 +581,12 @@ app and runs `tests/smoke_exe.py` on the result.
 - **PS4 controller status.** Not tested with a real controller. The battery and cable bits are
   read where Linux's hid-sony driver reads them, and the tests use made-up USB and Bluetooth
   reports. Bluetooth on Windows is the least certain part.
-- **8BitDo SN30 status.** Not tested with a real controller. The SN30 Pro ids and its battery
-  byte follow SDL's 8BitDo driver (`SDL_hidapi_8bitdo.c`); other SN30 models are matched by name
-  only, since their ids aren't published. The tests use made-up reports and device lists.
+- **8BitDo controller status.** Not tested with any real controller. USB ids come from SDL, the
+  Linux kernel, fwupd, SDL_GameControllerDB and game-devices-udev; they are second-hand, since 8BitDo
+  publishes no list. The battery byte follows SDL's 8BitDo driver (`SDL_hidapi_8bitdo.c`). No id was
+  found for the Arcade Controller, PCE / TG16, GC, Lite, FlipPad, Ultimate 3C, Ultimate 3E and Lite SE
+  for Xbox: those are found only if the name they report matches. The tests use made-up reports and
+  device lists.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
 - **Online covers.** Fetching a real libretro-thumbnails cover was checked once, by hand. These
