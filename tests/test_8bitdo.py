@@ -163,10 +163,61 @@ ck("no reports: battery unknown", s.connected and "no battery report" in s.label
 s = first("Nintendo", FakeHid([dev(bus=1)], busy=True))
 ck("held by another program", s.connected and "in use by another program" in s.label(), s.label())
 
-h = FakeHid([dev(0x2009, 0x057E, "8BitDo SN30 Pro", bus=2)])
+# ---- Switch mode over Bluetooth (the original SN30's only battery route)
+def sw(rid, b, n=49):
+    r = bytearray(n); r[0], r[2] = rid, b
+    return list(r)
+SHORT = [0x3F] + [0] * 11
+sb = ro.switch_battery_from_report
+ck("Switch report: the five levels", [sb(sw(0x30, n << 5)) for n in range(5)]
+   == [(n * 25, False, False) for n in range(5)])
+ck("Switch report: charging, full on the cable", sb(sw(0x21, 0x50)) == (50, True, False)
+   and sb(sw(0x21, 0x90)) == (100, False, True))
+ck("Switch report: connection bits ignored", sb(sw(0x31, 0x6E)) == (75, False, False))
+ck("Switch report: short report, impossible level, too short, empty: none",
+   sb(SHORT) is None and sb(sw(0x30, 0xA0)) is None and sb([0x30, 0]) is None and sb([]) is None)
+
+class SwitchDev(FakeDev):
+    """Queued reports first, then answers a device-info request with `reply`."""
+    def write(self, data):
+        self.hid.written.append(bytes(data))
+        if self.hid.reply: self.hid.reports += [SHORT, self.hid.reply]
+        return len(data)
+class SwitchHid(FakeHid):
+    def __init__(self, devs, reports=(), reply=None, **kw):
+        super().__init__(devs, reports, **kw); self.reply, self.written = reply, []
+    def device(self): return SwitchDev(self)
+def swpad(name="8BitDo SN30", bus=2): return [dev(0x2009, 0x057E, name, bus=bus)]
+
+h = SwitchHid(swpad(), reply=sw(0x21, 0x60))
 s = first("Nintendo", h)
-ck("Switch-mode SN30 by name: connection only, not opened", s.connected and s.battery is None
-   and h.opened == [] and "no battery info in Switch mode" in s.label(), s.label())
+ck("SN30 in Switch mode: about 75%", s.short() == "8BitDo SN30: Bluetooth, about 75%" and h.closed == 1, s.short())
+ck("long label", s.label() == "8BitDo SN30: connected (Bluetooth), battery about 75%", s.label())
+ck("asked once for device info: 49 bytes, command 0x02, rumble off",
+   h.written == [bytes([1, 0, 0, 1, 0x40, 0x40, 0, 1, 0x40, 0x40, 2]) + bytes(38)], h.written)
+h = SwitchHid(swpad(), [SHORT, sw(0x30, 0x30)])
+s = first("Nintendo", h)
+ck("full reports already on: read without asking", s.short() == "8BitDo SN30: Bluetooth, about 25% charging"
+   and h.written == [], s.short())
+s = first("Nintendo", SwitchHid(swpad(), reply=sw(0x21, 0)))
+ck("blank battery byte is not shown as 0%", s.battery is None and "empty or not reported" in s.short(), s.short())
+h = SwitchHid(swpad())
+s = first("Nintendo", h, timeout_ms=5)
+ck("no answer: says so, asked twice", "no battery report" in s.short() and len(h.written) == 2 and h.closed == 1, s.short())
+s = first("Nintendo", SwitchHid(swpad(), busy=True))
+ck("Switch mode, held by another program", "in use by another program" in s.short(), s.short())
+s = first("Nintendo", FakeHid(swpad()))  # its device has no write()
+ck("write fails: no crash", s.connected and "read failed" in s.short(), s.short())
+h = SwitchHid(swpad("8BitDo SN30 Pro", bus=1), reply=sw(0x21, 0x60))
+s = first("Nintendo", h)
+ck("Switch mode over USB: connection only, not opened", h.opened == [] and "no battery info in Switch mode" in s.short(), s.short())
+h = SwitchHid(swpad("Pro Controller"), reply=sw(0x21, 0x60))
+ck("a real Switch Pro Controller is never opened", ro.eightbitdo_statuses(h) == [] and h.opened == h.written == [])
+infos = [dict(swpad("Wireless Gamepad")[0], mac="e417d8000001", real_name="Pro Controller")]
+s = ro.eightbitdo_statuses(SwitchHid([], reply=sw(0x21, 0x80)), infos=infos)[0]
+ck("known by its address only: battery too", s.short() == "8BitDo controller: Bluetooth, about 100%", s.short())
+s = first("Nintendo", FakeHid([dev(0x2840, name="8BitDo SN30 GamePad", bus=2)]))
+ck("SN30 in D-input mode: points to Switch mode", "Switch mode (Start + Y)" in s.short(), s.short())
 
 h = FakeHid([dev(0x5006, name="8BitDo M30 gamepad", bus=2)])
 s = first("Sega", h)

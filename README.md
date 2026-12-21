@@ -475,7 +475,7 @@ wireless adapter) is connected to this computer, and its battery, for example
 Each 8BitDo controller shows on the tab of the system it is styled on, for example
 `8BitDo SN30 Pro: Bluetooth, 81%`. The **All** tab shows any of them. It works like the PS4
 controller status: checked when you open the tab and every 10 seconds, click the text to check
-right away, read only.
+right away. It never changes a controller's settings.
 
 | Tab | Controllers |
 |---|---|
@@ -493,18 +493,26 @@ right away, read only.
   Ultimate 2 and Ultimate 3C+ in D-input / Bluetooth mode, and Ultimate 3 for Xbox in Bluetooth
   mode. "needs newer controller firmware" means the pad's firmware doesn't send it yet (update it
   with 8BitDo's software). The other models show "battery not reported".
+- **Battery of the original SN30 / SF30** (and any other 8BitDo pad) in **Switch mode over
+  Bluetooth**: turn it on with **Start + Y** and pair it. It shows in steps of 25%, for example
+  `8BitDo controller: Bluetooth, about 75%`: in that mode the pad speaks the Switch Pro Controller's
+  protocol, which has five levels. "battery empty or not reported" means the pad sent a blank level.
+  To get it, the app sends the pad one status request per check; it changes no setting.
+- **The 2.4G SN30 / SF30 can't show its battery:** its receiver plugs into the console, not a
+  computer. Its light blinks red when the battery is low, blinks green while charging and stops
+  blinking when full.
 - **USB** also means a 2.4G receiver. A receiver left plugged in can show as connected while its
   controller is off.
 - **Several at once:** each one is listed with its own connection and battery. Identical models are
   numbered: `8BitDo SN30 Pro #1`, `8BitDo SN30 Pro #2`.
 - **Modes.** D-input mode (usually **B + Start**, or the mode switch) works best and is the only one
-  that gives the SN30 Pro's battery. In the other modes the controller poses as another brand's:
+  that gives the SN30 Pro's exact battery. In the other modes the controller poses as another brand's:
 
   | Mode | Bluetooth (Windows) | USB |
   |---|---|---|
   | D-input | model and battery | model and battery |
   | X-input | model, from the name it was paired with | model only if its USB name says 8BitDo |
-  | Switch | "8BitDo controller", on the Nintendo tab | not recognised |
+  | Switch | "8BitDo controller" and approximate battery, on the Nintendo tab | not recognised |
   | macOS | "8BitDo controller", on the Nintendo tab | shows as a PS4 controller |
 
   Over Bluetooth it is recognised by its address, which starts with 8BitDo's own prefix (E4:17:D8).
@@ -601,6 +609,8 @@ app and runs `tests/smoke_exe.py` on the result.
   found for the Arcade Controller, PCE / TG16, GC, Lite, FlipPad, Ultimate 3C, Ultimate 3E and Lite SE
   for Xbox: those are found only if the name they report matches. Recognising an SN30 in X-input, Switch and
   macOS mode relies on user reports of what Windows shows and on 8BitDo's registered address prefix.
+  The Switch-mode battery follows SDL's and Linux's Switch drivers; whether the original SN30 fills
+  that level in is not confirmed (a level that never changes would mean it doesn't).
   The tests use made-up reports and device lists, also for several controllers at once.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
