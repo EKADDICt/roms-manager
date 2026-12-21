@@ -1,4 +1,4 @@
-# ROM Organizer — One App 4 All
+# Neon Rom Manager — One App 4 All
 
 A desktop app that sorts a ROM collection for the device you play it on. It works out which
 console each file is for, sorts the files into the folders your flash cart, FPGA console or
@@ -7,7 +7,11 @@ NSP / XCI files, reads PlayStation `.pkg` files, sends packages to a jailbroken 
 MAME / FBNeo arcade sets and shows game covers.
 
 It is a single Python / Tkinter file (`rom_organizer.py`). A ready-to-run Windows build
-(`ROMsManager.exe`) is produced by GitHub Actions.
+(`NeonRomManager.exe`) is produced by GitHub Actions.
+
+The app used to be called ROM Organizer (`ROMsManager.exe`). Settings, undo history and the
+covers cache keep their old file names (`~/.rom_organizer_*`), so nothing is lost when you
+switch to the renamed build.
 
 ---
 
@@ -173,13 +177,13 @@ Switch NSP (PFS0) / XCI, and PlayStation packages.
 
 ## Download (Windows)
 1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
-   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6.5 at the time of writing).
+   `NeonRomManager-v<version>-win-x64.zip` from the latest release (v0.6.5 at the time of writing).
 2. Extract the whole zip.
-3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
+3. Run `NeonRomManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
 
 For an untested build of the latest code, open **Actions > Build Windows .exe**, pick the latest
-successful run and download the **ROMsManager-windows** artifact.
+successful run and download the **NeonRomManager-windows** artifact.
 
 **Publishing a release:** add `.github/release-notes/v<version>.md` and bump the version (see
 [Building the .exe yourself](#building-the-exe-yourself)). Then open **Actions > Build Windows
@@ -307,7 +311,7 @@ The same windows stay in the Settings menu (top right) on every tab.
   listed at the end with a hint.
 - nsz runs as a separate program, so the app works without it. From source, it uses `nsz` on
   PATH or the installed package; you can also pick an `nsz.exe`. The Windows build runs its own
-  bundled copy (`ROMsManager.exe --run-nsz ...`).
+  bundled copy (`NeonRomManager.exe --run-nsz ...`).
 
 **Keys.** Use your own `prod.keys` / `keys.txt`, dumped from your own console (for example with
 Lockpick_RCM). Pick the file in **Switch NSZ...**, or leave it in `~/.switch/` or
@@ -403,7 +407,7 @@ phantomptr, which installs them on a jailbroken PS5.
   **Connection** page (helper sent, ELF loader on port 9021). Installing fake packages also
   needs kstuff on the PS5. Allow PS5Upload through the firewall: the PS5 fetches each package
   from this computer (port 19113).
-- **How it works:** ROM Organizer adds one item per package to PS5Upload's own queue through
+- **How it works:** Neon Rom Manager adds one item per package to PS5Upload's own queue through
   its local API (`http://127.0.0.1:19113`, `POST /api/queue`, kind `install`, source
   `host_file`). PS5Upload streams and installs them one at a time; follow them in PS5Upload or
   with **Show queue**.
@@ -436,7 +440,7 @@ PS5 jailbreak pages to the console's browser.
   default, so an update can't remove the jailbreak), and extra command-line options.
 - The exploit host needs administrator rights (ports 53, 80 and 443). Set the console's DNS to
   this computer's address.
-- ROM Organizer only launches it with its documented options. None of its code is copied or
+- Neon Rom Manager only launches it with its documented options. None of its code is copied or
   bundled.
 
 ## Game covers
@@ -504,11 +508,11 @@ What the app does that a scanner may notice, all on purpose:
 
 It never installs anything when run as the .exe.
 
-- **Check the file.** Compare `certutil -hashfile ROMsManager.exe SHA256` with
+- **Check the file.** Compare `certutil -hashfile NeonRomManager.exe SHA256` with
   `SHA256SUMS.txt`, which is in the download and on the run's summary page.
 - **Report a false positive to Microsoft** at https://www.microsoft.com/en-us/wdsi/filesubmission.
   Choose "Home customer" and "Incorrectly detected as malware", upload the zip or
-  `ROMsManager.exe`, and give the detection name from Windows Security > Protection history.
+  `NeonRomManager.exe`, and give the detection name from Windows Security > Protection history.
   Other antivirus vendors have similar forms.
 - **The real fix is code signing.** Options:
   - SignPath Foundation: free certificates for open-source projects; the repository must be
@@ -528,7 +532,7 @@ python -m pip install --no-binary pyinstaller -r requirements-build.txt
 Then run the `pyinstaller ... --onedir --noupx ...` command from
 `.github/workflows/build-exe.yml`, and check the result:
 ```
-python tests/smoke_exe.py dist/ROMsManager/ROMsManager.exe
+python tests/smoke_exe.py dist/NeonRomManager/NeonRomManager.exe
 ```
 - `assets/icon.ico` and the small window icon are drawn by `tools/make_icon.py`.
 - File properties (name, version, description) come from `assets/version_info.txt`; bump the
