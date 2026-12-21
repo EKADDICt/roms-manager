@@ -265,6 +265,12 @@ shows its game count; tabs with no games are greyed out. The sidebar, search, fi
 and the Switch buttons work inside the current tab, and the app reopens on the tab you used last.
 **Organize and Export CSV use the current tab only.** Use **All** to organize everything at once.
 
+**Systems sidebar.** Clicking an entry on the left (**All ROMs**, a maker or a system) lists its
+games and also selects all of them, so Organize and the other actions work on exactly that set.
+Click a game afterwards to narrow the selection, and click the sidebar entry again to select all
+of its games again. When the app refreshes the list by itself (after a scan or **Assign system**),
+it leaves your selection alone.
+
 **Look and Settings.** The app uses one theme, **Arcade Neon**: a near-black cabinet with
 neon magenta and cyan, inspired by arcade machines (original colours, no logos). **Settings** at
 the top right holds: Look up covers online, Open covers folder, Open keys folder, Switch NSZ

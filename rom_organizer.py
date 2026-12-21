@@ -5377,6 +5377,14 @@ COLUMNS = {  # id: (heading, width, stretch, anchor)
 }
 
 
+def side_filter(iid):
+    """The list filter for a systems-sidebar entry: None for "All", "@Maker" for a maker,
+    else the system name."""
+    if iid == "__all__":
+        return None
+    return "@" + iid[3:] if iid.startswith("mk:") else iid[4:]
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -5663,6 +5671,13 @@ class App(tk.Tk):
         self.side = ttk.Treeview(side, show="tree", selectmode="browse", style="Side.Treeview")
         self.side.pack(fill="both", expand=True)
         self.side.bind("<<TreeviewSelect>>", self._on_side_select)
+        # A click or key in the sidebar marks the next selection change as the user's, so
+        # it also selects that entry's games (the app's own re-selection after a rescan
+        # only filters).
+        self._side_user = False
+        self.side.bind("<ButtonPress-1>", self._mark_side_user, add="+")
+        self.side.bind("<KeyPress>", self._mark_side_user, add="+")
+        self.side.bind("<ButtonRelease-1>", self._on_side_release, add="+")
         paned.add(side, weight=0)
 
         main = ttk.Frame(paned, style="Card.TFrame", padding=10)
@@ -5746,7 +5761,7 @@ class App(tk.Tk):
         for ev in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             self.tree.bind(ev, self._on_right_click)
         self.tree.bind("<Delete>", lambda e: self.remove_selected())
-        self.tree.bind("<Control-a>", lambda e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
+        self.tree.bind("<Control-a>", lambda e: (self.select_all_listed(), "break")[1])
 
         # options + actions
         bottom = ttk.Frame(outer, style="Card.TFrame", padding=14)
@@ -6842,6 +6857,7 @@ class App(tk.Tk):
                 self.exploit_dl_btn.pack_forget()
 
     def _update_sidebar(self, tabs=True):
+        self._side_user = False  # the re-selection below is the app's, not a click
         self._update_ps_row()
         if tabs:
             self._update_tabs()
@@ -6878,11 +6894,36 @@ class App(tk.Tk):
         sel = self.side.selection()
         if not sel:
             return
-        iid = sel[0]
-        new = (None if iid == "__all__" else "@" + iid[3:] if iid.startswith("mk:") else iid[4:])
+        new = side_filter(sel[0])
         if new != self.system_filter:
             self.system_filter = new
             self.refresh()
+        if self._side_user:
+            # Picking "All", a maker or a system selects every game it lists, so Organize
+            # and the other actions work on exactly that set.
+            self._side_user = False
+            self.select_all_listed()
+
+    def _mark_side_user(self, _e=None):
+        self._side_user = True
+
+    def _on_side_release(self, e):
+        """Clicking the entry that is already picked changes nothing, so Tk sends no select
+        event: select its games again here (handy after picking a few by hand)."""
+        if not self._side_user:
+            return
+        iid = self.side.identify_row(e.y)
+        if (iid and iid in self.side.selection() and side_filter(iid) == self.system_filter
+                and "indicator" not in self.side.identify_element(e.x, e.y)):
+            self._side_user = False
+            self.select_all_listed()
+
+    def select_all_listed(self):
+        """Select every game in the list (what the sidebar, tab, search and filters show)."""
+        rows = self.tree.get_children()
+        self.tree.selection_set(rows)
+        if rows:
+            self.tree.see(rows[0])
 
     def _fill_row_menu(self, tab):
         """(Re)build the right-click menu. The NSP/XCI (Switch) entries only show on the
