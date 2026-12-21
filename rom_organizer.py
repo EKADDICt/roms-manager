@@ -95,6 +95,7 @@ EXT_TO_SYSTEM = {
     ".nes": "Nintendo NES", ".fds": "Famicom Disk System",
     ".sfc": "Super Nintendo", ".smc": "Super Nintendo", ".swc": "Super Nintendo",
     ".fig": "Super Nintendo", ".bs": "Super Nintendo",
+    ".mgd": "Super Nintendo",  # Multi Game Doctor 2: headerless, HiROM games interleaved
     ".gb": "Game Boy", ".gbc": "Game Boy Color", ".gba": "Game Boy Advance",
     ".n64": "Nintendo 64", ".z64": "Nintendo 64", ".v64": "Nintendo 64",
     ".nds": "Nintendo DS", ".3ds": "Nintendo 3DS", ".cia": "Nintendo 3DS",
@@ -476,7 +477,7 @@ class Rom:
     companions: list = field(default_factory=list)  # extra files of a disc set
     dup_of: str = ""
     uid: int = 0
-    hdr: str = ""   # NES header kind: "nes2", "ines" or "bad"
+    hdr: str = ""   # NES: "nes2"/"ines"/"bad"; N64: byte order; SNES: "interleaved" or ""
     how: str = ""   # how the system was identified (Header, Extension, ...)
     note: str = ""  # detail about the identification
     pkg: dict = None  # PlayStation .pkg metadata (read_pkg), None for other files
@@ -931,7 +932,9 @@ def system_from_name(stem: str):
 
 
 _GB_LOGO = bytes.fromhex("CEED6666CC0D000B")
-_SNES_EXTS = {".sfc", ".smc", ".swc", ".fig", ".bin", ".rom", ".img", ".dat", ""}
+_SNES_EXTS = {".sfc", ".smc", ".swc", ".fig", ".mgd", ".bin", ".rom", ".img", ".dat", ""}
+# Map mode bytes of HiROM boards (HiROM, ExHiROM, fast HiROM, fast ExHiROM, SPC7110)
+_SNES_HIROM_MAPS = {0x21, 0x25, 0x31, 0x35, 0x3A}
 _DISC_EXTS = {".iso", ".bin", ".img"}
 _PCECD_SIG = b"PC Engine CD-ROM SYSTEM"
 
@@ -958,6 +961,34 @@ def _looks_snes(head: bytes, size: int) -> bool:
             if comp ^ chk == 0xFFFF and comp not in (0, 0xFFFF):
                 return True
     return False
+
+
+def snes_interleaved(head: bytes, size: int) -> bool:
+    """HiROM game stored in Game Doctor / MGD order (each 64 KB bank's halves swapped).
+
+    The HiROM header then sits in the LoROM spot (0x7FC0) with a HiROM map mode byte,
+    which is the same test uCON64 uses. Emulators undo this; flash carts and FPGA
+    consoles (SD2SNES / FXPAK, Super Nt) need a plain .sfc.
+    """
+    if size < 0x10000:
+        return False
+    o = 0x7FC0 + (512 if size % 1024 == 512 else 0)
+    if o + 0x20 > len(head):
+        return False
+    comp = head[o + 0x1C] | (head[o + 0x1D] << 8)
+    chk = head[o + 0x1E] | (head[o + 0x1F] << 8)
+    return comp ^ chk == 0xFFFF and comp not in (0, 0xFFFF) and head[o + 0x15] in _SNES_HIROM_MAPS
+
+
+def snes_layout(path: Path) -> str:
+    """'interleaved' for a HiROM game in MGD / Game Doctor order, '' otherwise."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            head = f.read(0x8200)
+    except OSError:
+        return ""
+    return "interleaved" if snes_interleaved(head, size) else ""
 
 
 def sniff_bytes(head: bytes, size: int, ext: str):
@@ -1602,6 +1633,8 @@ def scan_folder(root: Path, recursive: bool, progress=lambda n: None, deep: bool
             rom.hdr = nes_header(p)
         elif system == "Nintendo 64" and p.suffix.lower() not in ARCHIVE_EXT:
             rom.hdr = n64_order(p)
+        elif system == "Super Nintendo" and deep and p.suffix.lower() not in ARCHIVE_EXT:
+            rom.hdr = snes_layout(p)
         roms.append(rom)
         if i % 25 == 0:
             stage(i, len(todo))
@@ -2416,6 +2449,8 @@ class Planner:
                 return "Larger than 64 MiB"
         if system == "Nintendo NES" and rom.hdr == "bad":
             return "No iNES header (Neon64 needs one)"
+        if system == "Super Nintendo" and rom.hdr == "interleaved":
+            return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
         exts = SC64_EXTS.get(system)
         if exts and ext not in exts:
             return "Menu expects " + "/".join(sorted(exts))
@@ -2445,6 +2480,8 @@ class Planner:
         if ext in ARCHIVE_EXT:
             return "Extract first - the cart reads loose ROM files"
         if rom.system == "Super Nintendo":
+            if rom.hdr == "interleaved":
+                return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
             if ext not in SD2SNES_EXTS:
                 return "Unusual extension - rename to .sfc"
             if rom.size > 16 * 1024 * 1024:
@@ -2485,6 +2522,11 @@ class Planner:
                 if exts and ext not in exts and not rom.companions:
                     return f"Core doesn't list {ext}"
             return ""
+        if self.profile == PROFILE_SUPERNT and rom.system == "Super Nintendo":
+            if rom.hdr == "interleaved":
+                return "Interleaved HiROM (MGD layout) - convert to a plain .sfc first"
+            if ext == ".mgd":
+                return "Rename to .sfc - the jailbreak menu may not list .mgd"
         if self.card.get("exists") and pid and pid not in self.card["dirs"]:
             return f"Folder '{pid}' will be created"
         if self.profile == PROFILE_NTMINI:
