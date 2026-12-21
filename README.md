@@ -521,6 +521,41 @@ right away. It never changes a controller's settings.
   without serial numbers or full Bluetooth addresses.
 - Keyboards, mice, USB adapters and retro receivers are ignored.
 
+## Game covers
+Select a game and its cover appears in the **Cover** panel. The app looks for one in this order:
+1. **A cover you set yourself.** Use **Set from file...** (PNG, JPG, GIF, BMP or WebP).
+2. **An image next to the ROM** with the same name (`Game (USA).png`), or in a `covers`,
+   `boxart`, `Named_Boxarts`, `images` or `media/covers` folder beside it.
+3. **The icon inside the file:**
+   - PS4 / PS5: the `icon0.png` stored in the clear in the package.
+   - Switch NSP / NSZ / XCI / XCZ: the game's own icon and title, read from its Control NCA with
+     your `prod.keys`. nsz never compresses that small part, so `.nsz` / `.xcz` need no
+     decompression. eShop dumps need their `.tik`.
+4. **Online, only if you turn on Settings > Look up covers online** (off by default): box art from
+   [libretro-thumbnails](https://github.com/libretro-thumbnails/libretro-thumbnails), the free
+   community set that RetroArch uses.
+   - Matching is by name. Tags, accents, "The", punctuation and scene-style names are ignored,
+     and sequel numbers must match.
+   - Images come from raw.githubusercontent.com, or from thumbnails.libretro.com when GitHub
+     can't be reached.
+   - Each request times out after 8 s. With no internet the panel says "offline".
+
+Cover tools: **Find cover** under the picture, and the rest in the **More** menu beside it
+(also in the list's right-click menu).
+- **Find cover** looks again for one game.
+- **Search cover...** lists the closest libretro names to pick from, or tries a name you type.
+- **Set from file...** uses an image of your own.
+- **Remove cover** forgets a cover.
+- **Covers for the whole list** fetches covers for all listed games, then shows the games still missing
+  one, grouped by system.
+- The panel always says why a game has no cover.
+
+There is no online source for arcade, Neo Geo, or PS4 / PS5 / Switch box art (only the icons
+inside the files), so use local images or **Set from file** for those. **No cover art ships with
+the app.**
+
+---
+
 ## Settings and files it creates
 | Path | What |
 |---|---|

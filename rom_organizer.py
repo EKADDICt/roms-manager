@@ -91,7 +91,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "Neon Rom Manager"
-APP_VERSION = "0.7.0"  # keep in step with assets/version_info.txt
+APP_VERSION = "0.7.1"  # keep in step with assets/version_info.txt
 CONFIG_FILE = Path.home() / ".rom_organizer_config.json"
 UNDO_FILE = Path.home() / ".rom_organizer_undo.json"
 
