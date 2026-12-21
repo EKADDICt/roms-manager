@@ -93,7 +93,7 @@ the games Analogue devices can play.
 |---|---|
 | NES | `.nes` |
 | Famicom Disk System | `.fds` |
-| Super Nintendo | `.sfc` `.smc` `.swc` `.fig` `.bs` |
+| Super Nintendo | `.sfc` `.smc` `.swc` `.fig` `.bs` `.mgd` (see [SNES .mgd files](#snes-mgd-files)) |
 | Game Boy / Color / Advance | `.gb` `.gbc` `.gba` |
 | Nintendo 64 / 64DD | `.n64` `.z64` `.v64` / `.ndd` |
 | DS / 3DS | `.nds` / `.3ds` `.cia` |
@@ -152,6 +152,19 @@ the file header, from tags in the file name, or from the folder name.
 - Other: `.rom` `.dsk`.
 - Arcade: MAME and FBNeo `.zip` sets (see [Arcade](#arcade-mame--fbneo)).
 
+### SNES .mgd files
+`.mgd` files are Multi Game Doctor 2 dumps. They have no copier header, and HiROM games in them
+are stored interleaved (the two halves of each 64 KB bank swapped). Emulators undo that, but flash
+carts and FPGA consoles don't. So when you copy or move SNES games to a device card (SD2SNES /
+FXPAK Pro, Super Nt, SC64, Pocket):
+- an interleaved game (any extension) is written as a plain `.sfc`, without a copier header;
+- a plain (LoROM) `.mgd` is renamed to `.sfc`;
+- the confirmation says how many files that is, and Undo after a move rebuilds the original files
+  byte for byte.
+
+The Generic profile keeps `.mgd` files as they are. An interleaved file of a size that can't be
+converted gets a warning in the Status column.
+
 ### Identified from the header
 Whatever the extension: Game Boy / Color / Advance, DS, 3DS,
 N64, NES, FDS, SNES, Genesis, Master System, Game Gear, Lynx, Atari 7800, Neo Geo Pocket,
@@ -160,7 +173,7 @@ Switch NSP (PFS0) / XCI, and PlayStation packages.
 
 ## Download (Windows)
 1. Open the [**Releases**](https://github.com/EKADDICt/roms-manager/releases) page and download
-   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6.4 at the time of writing).
+   `ROMsManager-v<version>-win-x64.zip` from the latest release (v0.6.5 at the time of writing).
 2. Extract the whole zip.
 3. Run `ROMsManager.exe` from the extracted folder. Keep the `_internal` folder next to it: the
    app is a folder build, not a single file.
@@ -550,6 +563,9 @@ app and runs `tests/smoke_exe.py` on the result.
   - The SC64 folder names `N64`, `NES`, `ChannelF` and `64DD` are this app's choice; `GBC`,
     `snes_rom` and `smsPlus64` are the stock names.
   - The stock SD2SNES save location is unverified, so only saves next to the ROM are moved.
+  - Interleaved `.mgd` detection and conversion follow uCON64 (a valid header in the LoROM spot
+    with a HiROM map byte; its 24 Mbit and Extended HiROM block orders) and were tested on
+    synthetic files, not real Multi Game Doctor dumps.
   - Atmosphere has no standard games folder; `/Games` is this app's choice. The card's file
     system (for the FAT32 4 GB warning) is read on Windows and Linux only.
 - **Arcade sorting.** Tested on small hand-written catver.ini, listxml, Logiqx and ClrMamePro
