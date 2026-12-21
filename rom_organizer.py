@@ -58,8 +58,8 @@ What it does
     github.com/soniciso1/poopicker) - an offline DNS + HTTP/HTTPS host that
     serves the jailbreak sites to the console. It is a separate app you supply;
     roms-manager only starts it with its documented options, bundling no code.
-  * Sony tab: shows whether a PS4 controller (DualShock 4) is plugged in over
-    USB or paired over Bluetooth, and its battery %, read through hidapi.
+  * Sony tab: shows every PS4 controller (DualShock 4) plugged in over USB or
+    paired over Bluetooth, and its battery %, read through hidapi.
   * The same for 8BitDo controllers, each on the tab of the system it is styled on
     (battery on the Pro and newer Ultimate models that report it; connection only
     otherwise).
@@ -67,7 +67,6 @@ What it does
 from __future__ import annotations
 
 import csv
-import functools
 import hashlib
 import json
 import math
@@ -81,6 +80,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+import uuid
 import webbrowser
 import zipfile
 import tkinter as tk
@@ -5265,7 +5266,6 @@ class ControllerStatus:
     full: bool = False
     note: str = ""                # why the battery is unknown, or why nothing was found
     title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30 Pro"
-    more: int = 0                 # other models connected at the same time
 
     def label(self) -> str:
         t = self.title
@@ -5285,11 +5285,10 @@ class ControllerStatus:
         if not self.connected:
             return f"{t}: {self.note or 'not connected'}"
         via = self.connection or "connected"
-        more = f" (+{self.more} more)" if self.more else ""
         if self.battery is None:
-            return f"{t}: {via}, {self.note or 'battery unknown'}{more}"
+            return f"{t}: {via}, {self.note or 'battery unknown'}"
         state = " full" if self.full else " charging" if self.charging else ""
-        return f"{t}: {via}, {self.battery}%{state}{more}"
+        return f"{t}: {via}, {self.battery}%{state}"
 
 
 @dataclass
@@ -5327,44 +5326,150 @@ def ds4_battery_from_report(report) -> tuple[str, int, bool, bool] | None:
     return conn, min(level, 10) * 10, charging, full
 
 
-def _ds4_devices(hid):
-    seen, out = set(), []
-    for pid in DS4_PRODUCTS:
+# What the paired-device list and the USB descriptor say about a pad, whatever ids it shows:
+#   mac       = its Bluetooth address, 12 lower-case hex digits
+#   real_name = the name it paired with, or its own USB product name
+# In X-input mode Windows calls every pad "Bluetooth XINPUT compatible input device" (045E:02E0)
+# or "Controller (XBOX 360 For Windows)" (045E:028E), so product_string alone can't tell an SN30.
+def _win_pad_identity(path) -> tuple[str, str]:
+    """(mac, real name) of a HID device path on Windows, "" for what isn't known. Walks up the
+    device tree to the Bluetooth / USB device itself (cfgmgr32), then looks up the paired name."""
+    import ctypes
+    from ctypes import byref, wintypes
+    path = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
+    # \\?\hid#vid_045e&pid_028e&ig_00#8&1a2b&0&0000#{class guid} -> HID\VID_045E&PID_028E&IG_00\8&...
+    inst = re.sub(r"^\\\\[?.]\\", "", path).rsplit("#{", 1)[0].replace("#", "\\")
+    cfg = ctypes.WinDLL("cfgmgr32")
+    node = wintypes.DWORD()
+    if cfg.CM_Locate_DevNodeW(byref(node), ctypes.c_wchar_p(inst), 0):
+        return "", ""
+    for _ in range(5):
+        buf = ctypes.create_unicode_buffer(400)
+        if cfg.CM_Get_Device_IDW(node, buf, 400, 0):
+            break
+        dev_id = buf.value.upper()
+        m = re.search(r"&([0-9A-F]{12})_C|DEV_([0-9A-F]{12})", dev_id)
+        if dev_id.startswith("BTH") and m:
+            mac = (m[1] or m[2]).lower()
+            return mac, _win_paired_name(mac)
+        if dev_id.startswith("USB\\") and not re.search(r"&(MI|IG)_", dev_id):
+            return "", _win_bus_name(cfg, node)
+        if cfg.CM_Get_Parent(byref(node), node, 0):
+            break
+    return "", ""
+
+
+def _win_bus_name(cfg, node) -> str:
+    """The name a device gave itself on its bus (a USB pad's product name), "" if none."""
+    import ctypes
+    from ctypes import byref, wintypes
+    # DEVPKEY_Device_BusReportedDeviceDesc {540b947e-8b40-45bc-a8a2-6a0b894cbda2}, 4
+    key = (ctypes.c_ubyte * 20)(*uuid.UUID("540b947e-8b40-45bc-a8a2-6a0b894cbda2").bytes_le,
+                                4, 0, 0, 0)
+    buf, size, kind = ctypes.create_unicode_buffer(400), wintypes.ULONG(800), wintypes.ULONG()
+    failed = cfg.CM_Get_DevNode_PropertyW(node, byref(key), byref(kind), buf, byref(size), 0)
+    return "" if failed else buf.value.strip()
+
+
+def _win_paired_name(mac: str) -> str:
+    """The name a Bluetooth device had when it was paired with this PC (Windows registry)."""
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services"
+                            rf"\BTHPORT\Parameters\Devices\{mac}") as k:
+            for value in ("Name", "LEName", "FriendlyName"):
+                try:
+                    raw = winreg.QueryValueEx(k, value)[0]
+                except OSError:
+                    continue
+                name = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+                name = name.strip("\0 ")
+                if name:
+                    return name
+    except OSError:
+        pass
+    return ""
+
+
+def _pad_identity(info) -> tuple[str, str]:
+    """(mac, real name) of one enumerated device, "" for what isn't known."""
+    mac = name = ""
+    if sys.platform == "win32":
         try:
-            infos = hid.enumerate(SONY_VID, pid)
+            mac, name = _win_pad_identity(info["path"])
         except Exception:
-            continue
-        for d in infos:
-            path = d.get("path")
-            if path and path not in seen:
-                seen.add(path)
-                out.append(d)
+            pass
+    if not mac:  # hidapi's serial number of a Bluetooth pad is its address
+        digits = re.sub(r"[:\-\s]", "", info.get("serial_number") or "").lower()
+        if re.fullmatch(r"[0-9a-f]{12}", digits) and (
+                info.get("bus_type") != 1 or digits.startswith(EIGHTBITDO_OUI)):
+            mac = digits
+    return mac, name
+
+
+def _is_gamepad(info) -> bool:
+    return info.get("usage_page") == 1 and info.get("usage") in (4, 5)  # joystick, game pad
+
+
+def _pad_infos(hid) -> list[dict]:
+    """Every connected HID device once, with its `mac` and `real_name` when it is a game pad."""
+    try:
+        infos = hid.enumerate(0, 0)  # all of them: some pads use other makers' ids
+    except Exception:
+        return []
+    by_path = {}
+    for d in infos or []:
+        path = d.get("path")
+        # Linux lists one path once per usage: the game pad one says what it is
+        if path and (path not in by_path or
+                     (_is_gamepad(d) and not _is_gamepad(by_path[path]))):
+            by_path[path] = d
+    out = []
+    for d in by_path.values():
+        d = dict(d, mac="", real_name="")
+        if _is_gamepad(d) or not d.get("usage_page"):
+            d["mac"], d["real_name"] = _pad_identity(d)
+        out.append(d)
     return out
 
 
-def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
-    """Look for a DualShock 4 and read its battery. `hid` is the hidapi module (or a stand-in
-    in the tests); by default the real one, or "support not installed" when it is missing.
-    Takes at most about reads * timeout_ms per controller: run it off the UI thread."""
-    hid = hid if hid is not None else _hid()
-    if hid is None:
-        return DS4Status(note="controller support (hidapi) not available")
-    devs = _ds4_devices(hid)
-    if not devs:
-        return DS4Status(note="not connected")
-    best = None
+def _one_per_pad(infos: list[dict]) -> list[dict]:
+    """Windows lists each part of a pad (game pad, keyboard, vendor data) as its own device: keep
+    one per physical pad, the game pad part where there is one. Sorted, so that two identical
+    pads keep their order from one check to the next."""
+    ids = lambda d: (d.get("vendor_id"), d.get("product_id"))
+    pads = {ids(d) for d in infos if _is_gamepad(d)}
+    out = {}
+    for d in sorted(infos, key=lambda d: str(d["path"])):
+        if ids(d) in pads and not _is_gamepad(d):
+            continue
+        path = d["path"]
+        path = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
+        # ...&col02#8&1a2b3c&0&0001#{guid}: parts of one interface differ only in these two numbers
+        part = re.sub(r"&col[0-9a-f]+|&[0-9a-f]{4}(?=#\{)", "", path.lower())
+        out.setdefault(d["mac"] or part, d)
+    return list(out.values())
+
+
+def ds4_statuses(hid, infos=None, reads: int = 6, timeout_ms: int = 250) -> list[DS4Status]:
+    """Every connected DualShock 4 with its battery. `hid` is the hidapi module (or a stand-in in
+    the tests). Takes at most about reads * timeout_ms per controller: run it off the UI thread."""
+    infos = _pad_infos(hid) if infos is None else infos
+    devs = _one_per_pad([d for d in infos if d.get("vendor_id") == SONY_VID
+                         and d.get("product_id") in DS4_PRODUCTS
+                         and not eightbitdo_model(d)])  # an 8BitDo pad in macOS mode poses as one
+    found = []  # (mac, status)
     for info in devs:
-        pid = info.get("product_id", 0)
-        name = DS4_PRODUCTS.get(pid, "DualShock 4")
+        name = DS4_PRODUCTS[info["product_id"]]
         bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
         conn = {1: "USB", 2: "Bluetooth"}.get(bus, "")
-        st = DS4Status(connected=True, name=name, connection=conn)
+        st, mac = DS4Status(connected=True, name=name, connection=conn), info["mac"]
+        found.append([mac, st])
         try:
             dev = hid.device()
             dev.open_path(info["path"])
         except Exception:
             st.note = "in use by another program"
-            best = best or st
             continue
         try:
             if conn != "USB":
@@ -5372,6 +5477,13 @@ def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
                 # 0x05 is read; afterwards it sends the full 0x11 report.
                 try:
                     dev.get_feature_report(0x05, 41)
+                except Exception:
+                    pass
+            elif len(devs) > 1 and not mac:
+                try:  # its Bluetooth address, to see that a paired pad on its cable is one pad
+                    addr = bytes(dev.get_feature_report(0x12, 64) or b"")[1:7]
+                    if len(addr) == 6 and any(addr):
+                        found[-1][0] = addr[::-1].hex()
                 except Exception:
                     pass
             for _ in range(reads):
@@ -5392,10 +5504,8 @@ def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
                 dev.close()
             except Exception:
                 pass
-        if st.battery is not None:
-            return st
-        best = best or st
-    return best
+    wired = {mac for mac, st in found if mac and st.connection == "USB"}
+    return [st for mac, st in found if st.connection == "USB" or mac not in wired]
 
 
 # ---- 8BitDo controllers, by system ---------------------------------------------------------
@@ -5407,6 +5517,10 @@ def ds4_status(hid=None, reads: int = 6, timeout_ms: int = 250) -> DS4Status:
 # plugin, SDL_GameControllerDB and game-devices-udev. Models without ids here (Arcade Controller,
 # PCE / TG16, Lite, FlipPad...) have none published: found by name only.
 EIGHTBITDO_VID = 0x2DC8
+EIGHTBITDO_OUI = "e417d8"  # Bluetooth addresses of 8BitDo pads start with this, in every mode
+# The controllers an 8BitDo pad poses as in its other modes: (vendor, product) -> mode
+EIGHTBITDO_POSES = {(0x045E, 0x028E): "X-input", (0x045E, 0x02E0): "X-input",
+                    (0x057E, 0x2009): "Switch", (0x054C, 0x05C4): "macOS"}
 # (tab, name, pattern in the reported name, product ids under 2DC8); the first pattern wins.
 EIGHTBITDO_MODELS = [
     # styled on one system
@@ -5419,9 +5533,9 @@ EIGHTBITDO_MODELS = [
     ("Sega", "M30", r"\bm30\b", (0x0651, 0x200A, 0x5001, 0x5006, 0x5101)),
     ("Sega", "S30 (Saturn mod kit)", r"\bs30\b|saturn", (0x6728,)),
     ("Sony", "P30 (PlayStation mod kit)", r"\bp30\b", (0x5107, 0x5108)),
-    ("Nintendo", "SN30 Pro+", r"\bsn30 pro ?(\+|plus)", (0x6002, 0x6102)),
-    ("Nintendo", "SN30 Pro", r"\bsn30 pro", (0x2100, 0x2101, 0x6001, 0x6101)),
-    ("Nintendo", "SF30 Pro", r"\bsf30 pro", (0x6000, 0x6100)),
+    ("Nintendo", "SN30 Pro+", r"\bsn30 ?pro ?(\+|plus)", (0x6002, 0x6102)),
+    ("Nintendo", "SN30 Pro", r"\bsn30 ?pro", (0x2100, 0x2101, 0x6001, 0x6101)),
+    ("Nintendo", "SF30 Pro", r"\bsf30 ?pro", (0x6000, 0x6100)),
     ("Nintendo", "N30 Pro 2", r"\bn30 pro ?2", (0x2865, 0x9015)),
     ("Nintendo", "N30 Pro", r"\bn(es)?30 pro", (0x3820, 0x9001)),
     ("Nintendo", "F30 Pro", r"\bfc?30 pro", (0x3810, 0x9000)),
@@ -5465,6 +5579,8 @@ EIGHTBITDO_MODELS = [
     ("Nintendo", "Ultimate / Pro 2 Wired", r"(?!)", (0x3106,)),
 ]
 EIGHTBITDO_UNKNOWN = ("Other", "controller")  # an 8BitDo pad that is newer than this list
+# ...or one whose address is 8BitDo's but whose mode hides the model: most are Nintendo-style
+EIGHTBITDO_HIDDEN = ("Nintendo", "controller")
 EIGHTBITDO_IDS = {(EIGHTBITDO_VID, pid): (tab, name)
                   for tab, name, _rx, pids in EIGHTBITDO_MODELS for pid in pids}
 # The first pads (2013-2017) used other companies' vendor numbers: exact id pairs only.
@@ -5525,7 +5641,11 @@ def eightbitdo_model(info) -> tuple[str, str] | None:
     vid, pid = info.get("vendor_id", 0), info.get("product_id", 0)
     prod = (info.get("product_string") or "").strip().lower()
     maker = (info.get("manufacturer_string") or "").lower()
-    ours = vid == EIGHTBITDO_VID or "8bitdo" in prod or "8bitdo" in maker
+    real = (info.get("real_name") or "").lower()
+    by_mac = (info.get("mac") or "").startswith(EIGHTBITDO_OUI)
+    if real and ("8bitdo" in real or by_mac):
+        prod = real  # see _win_pad_identity: the reported name may be a stand-in
+    ours = vid == EIGHTBITDO_VID or by_mac or "8bitdo" in prod or "8bitdo" in maker
     if ours:
         if re.search(r"keyboard|mouse|numpad|speaker|remote|\bdock\b|adapter|retro receiver",
                      prod):
@@ -5543,29 +5663,7 @@ def eightbitdo_model(info) -> tuple[str, str] | None:
         return None
     if info.get("usage_page") and not _is_gamepad(info):
         return None  # a keyboard, mouse or vendor interface
-    return EIGHTBITDO_UNKNOWN
-
-
-def _is_gamepad(info) -> bool:
-    return info.get("usage_page") == 1 and info.get("usage") in (4, 5)  # joystick, game pad
-
-
-def _eightbitdo_devices(hid, tab=None):
-    """[(model name, device info)] of the connected 8BitDo pads, on one maker tab or all."""
-    try:
-        infos = hid.enumerate(0, 0)  # every HID device: some pads use other makers' ids
-    except Exception:
-        return []
-    seen, out = set(), []
-    for d in infos or []:
-        path, model = d.get("path"), eightbitdo_model(d)
-        if path and path not in seen and model and tab in (None, model[0]):
-            seen.add(path)
-            out.append((model[1], d))
-    # Windows lists each part of a pad (game pad, keyboard, vendor data) as its own device:
-    # keep the game pad part where there is one.
-    pads = {name for name, d in out if _is_gamepad(d)}
-    return [(name, d) for name, d in out if name not in pads or _is_gamepad(d)]
+    return EIGHTBITDO_HIDDEN if (vid, pid) in EIGHTBITDO_POSES else EIGHTBITDO_UNKNOWN
 
 
 def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
@@ -5578,10 +5676,15 @@ def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
         return
     try:
         if how == "feature":
-            try:
-                feat = dev.get_feature_report(EIGHTBITDO_FEATURE, 64)
-            except Exception:
-                feat = None
+            feat = None
+            for attempt in range(5):  # the first tries can fail, as SDL allows for
+                try:
+                    feat = dev.get_feature_report(EIGHTBITDO_FEATURE, 64)
+                except Exception:
+                    pass
+                if feat:
+                    break
+                time.sleep(0.01)
             if not feat:
                 st.note = "needs newer controller firmware"
                 return
@@ -5609,45 +5712,86 @@ def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
             pass
 
 
-def eightbitdo_status(tab=None, hid=None, reads: int = 6,
-                      timeout_ms: int = 250) -> EightBitDoStatus:
-    """Look for an 8BitDo pad made for `tab`'s systems (None = any) and read its battery where the
-    pad reports it. With several, one with a battery reading wins and `more` counts the others.
-    `hid` is the hidapi module (or a stand-in in the tests). Run it off the UI thread."""
-    hid = hid if hid is not None else _hid()
-    if hid is None:
-        return EightBitDoStatus(note="controller support (hidapi) not available")
-    devs = _eightbitdo_devices(hid, tab)
-    if not devs:
-        return EightBitDoStatus(note="not connected")
-    best = None
-    for name, info in devs:
+def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
+                        timeout_ms: int = 250) -> list[EightBitDoStatus]:
+    """Every connected 8BitDo pad made for `tab`'s systems (None = any), with its battery where
+    the pad reports it. `hid` is the hidapi module (or a stand-in in the tests). Run it off the
+    UI thread."""
+    infos = _pad_infos(hid) if infos is None else infos
+    out = []
+    for info in _one_per_pad([d for d in infos if eightbitdo_model(d)]):
+        model_tab, name = eightbitdo_model(info)
+        if tab not in (None, model_tab):
+            continue
+        ids = info.get("vendor_id"), info.get("product_id")
         bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
         st = EightBitDoStatus(connected=True, name=name, title=f"8BitDo {name}",
                               connection={1: "USB", 2: "Bluetooth"}.get(bus, ""))
-        how = (EIGHTBITDO_BATTERY.get(info.get("product_id"))
-               if info.get("vendor_id") == EIGHTBITDO_VID else None)
+        how = EIGHTBITDO_BATTERY.get(ids[1]) if ids[0] == EIGHTBITDO_VID else None
+        mode = EIGHTBITDO_POSES.get(ids)
         if how:
             _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms)
+        elif mode:
+            st.note = f"no battery info in {mode} mode"
         elif name in EIGHTBITDO_BATTERY_MODELS:
             st.note = "no battery info in this mode"
         else:
             st.note = "battery not reported"
-        if best is None or st.battery is not None:
-            best = st
-        if st.battery is not None:
-            break
-    best.more = len({name for name, _d in devs}) - 1
-    return best
+        out.append(st)
+    return out
 
 
-# Controller status labels on the maker tabs: (key, tab, title, check function). The All tab shows
-# any 8BitDo pad, since a tab without games can't be opened.
-CONTROLLER_PADS = [("ds4", TAB_PS5_TOOLS, "PS4 controller", ds4_status)] + [
-    (f"8bitdo-{t.lower()}", t, "8BitDo controller",
-     functools.partial(eightbitdo_status, None if t == TAB_ALL else t))
-    for t in TABS if t == TAB_ALL or t in {m[0] for m in EIGHTBITDO_MODELS}]
+# Controller status on the maker tabs: tab -> what it looks for. The All tab shows every
+# controller, since a tab without games can't be opened.
+PAD_TABS = {t: "PS4 / 8BitDo controllers" if t in (TAB_ALL, TAB_PS5_TOOLS)
+            else "8BitDo controllers"
+            for t in TABS if t in {TAB_ALL, TAB_PS5_TOOLS} | {m[0] for m in EIGHTBITDO_MODELS}}
 PAD_REFRESH_MS = DS4_REFRESH_MS
+
+
+def controller_statuses(tab=TAB_ALL, hid=None, reads: int = 6,
+                        timeout_ms: int = 250) -> list[ControllerStatus]:
+    """Every connected controller to show on a maker tab, one status each; identical ones are
+    numbered ("PS4 controller #1", "#2"). Empty when there is none."""
+    hid = hid if hid is not None else _hid()
+    if hid is None:
+        return [ControllerStatus(title=PAD_TABS[tab],
+                                 note="controller support (hidapi) not available")]
+    infos, out = _pad_infos(hid), []
+    if tab in (TAB_ALL, TAB_PS5_TOOLS):
+        out += ds4_statuses(hid, infos, reads, timeout_ms)
+    out += eightbitdo_statuses(hid, None if tab == TAB_ALL else tab, infos, reads, timeout_ms)
+    out.sort(key=lambda st: st.title)
+    same, nth = Counter(st.title for st in out), Counter()
+    for st in out:
+        title = st.title
+        if same[title] > 1:
+            nth[title] += 1
+            st.title = f"{title} #{nth[title]}"
+    return out
+
+
+def controller_report(hid=None) -> str:
+    """What this computer says about each connected game pad, to report one that isn't
+    recognised. No serial number or full Bluetooth address: only the maker part of it."""
+    hid = hid if hid is not None else _hid()
+    if hid is None:
+        return "Controller support (hidapi) not available"
+    lines = []
+    for d in _pad_infos(hid):
+        model = eightbitdo_model(d)
+        if not (model or _is_gamepad(d)):
+            continue
+        what = (f"8BitDo {model[1]}" if model else
+                DS4_PRODUCTS.get(d.get("product_id")) if d.get("vendor_id") == SONY_VID else None)
+        bus = {1: "USB", 2: "Bluetooth"}.get(d.get("bus_type"), "unknown connection")
+        lines.append(f"{d.get('vendor_id', 0):04X}:{d.get('product_id', 0):04X}, {bus}, "
+                     f"usage {d.get('usage_page', 0)}/{d.get('usage', 0)}, "
+                     f"name \"{d.get('product_string') or ''}\", "
+                     f"maker \"{d.get('manufacturer_string') or ''}\", "
+                     f"own name \"{d['real_name']}\", address {d['mac'][:6] or 'unknown'}, "
+                     f"recognised as: {what or 'nothing'}")
+    return "\n".join(lines) or "No game controller found"
 
 
 def run_selftest_covers() -> int:
@@ -5680,8 +5824,8 @@ def run_selftest_covers() -> int:
         if _hid() is None:  # PS4 controller status: hidapi must be bundled
             print("covers: hidapi (hid) missing")
             return 1
-        ds4_status(reads=1, timeout_ms=50)  # no controller on the build machine: must not raise
-        eightbitdo_status(reads=1, timeout_ms=50)
+        controller_statuses(reads=1, timeout_ms=50)  # no controller on the build machine: must not raise
+        controller_report()
         print(f"covers ok {size[0]}x{size[1]}")
         return 0 if size == (222, 296) else 1
     except Exception as e:
@@ -6081,7 +6225,7 @@ class App(tk.Tk):
         self.tabs.bind("<<NotebookTabChanged>>", self._on_tab_change)
 
         # main area
-        paned = ttk.PanedWindow(outer, orient="horizontal")
+        paned = self.panels = ttk.PanedWindow(outer, orient="horizontal")
         paned.pack(fill="both", expand=True)
 
         side = ttk.Frame(paned, style="Card.TFrame", padding=(10, 10, 4, 10))
@@ -6151,22 +6295,23 @@ class App(tk.Tk):
         self.exploit_dl_btn = ttk.Label(fbar, text="Download PS5 exploit host",
                                         style="CardLink.TLabel", cursor="hand2")
         self.exploit_dl_btn.bind("<Button-1>", lambda e: self.open_exploit_download())
-        # Controller status (CONTROLLER_PADS): PS4 controller on the Sony tab, 8BitDo pads on
-        # the tab of their system. Plugged in / paired, and its battery. Checked in the background every
-        # PAD_REFRESH_MS while its tab is open; click the text to check now.
-        # They get a line of their own: the filter row is full on the Nintendo and Sony tabs.
-        self.pad_row = ttk.Frame(main, style="Card.TFrame")
-        self.pad_vars, self.pad_lbls, self._pad_busy, self._pad_job = {}, {}, set(), {}
-        for key, _tab, title, _fn in CONTROLLER_PADS:
-            self.pad_vars[key] = tk.StringVar(value=f"{title}: checking...")
-            lbl = ttk.Label(self.pad_row, textvariable=self.pad_vars[key], style="CardMuted.TLabel",
-                            cursor="hand2")
-            lbl.bind("<Button-1>", lambda e, k=key: self.refresh_pad(k, force=True))
-            self.pad_lbls[key] = lbl
+        # Controller status (PAD_TABS): one label per connected controller, PS4 ones on the Sony
+        # tab, 8BitDo ones on the tab of their system, all of them on All. Checked in the
+        # background every PAD_REFRESH_MS while such a tab is open; click one to check now.
+        # They get a line of their own, as wide as the window, so that several fit next to each
+        # other instead of pushing the list down.
+        self.pad_row = ttk.Frame(outer, style="Card.TFrame", padding=(16, 8, 16, 0))
+        self.pad_copy = ttk.Label(self.pad_row, text="Copy details", style="CardLink.TLabel",
+                                  cursor="hand2")
+        self.pad_copy.bind("<Button-1>", lambda e: self.copy_pad_details())
+        self.pad_copy.pack(side="right", anchor="n")
+        self.pad_box = ttk.Frame(self.pad_row, style="Card.TFrame")
+        self.pad_box.pack(side="left", fill="x", expand=True)
+        self.pad_box.bind("<Configure>", lambda e: self._layout_pads())
+        self.pad_lbls, self._pad_tab, self._pad_busy, self._pad_job = [], None, False, None
 
         wrap = ttk.Frame(main, style="Card.TFrame")
         wrap.pack(fill="both", expand=True)
-        self.list_wrap = wrap
         self.tree = ttk.Treeview(wrap, columns=list(COLUMNS), show="headings", selectmode="extended")
         for cid, (title, width, stretch, anchor) in COLUMNS.items():
             self.tree.heading(cid, text=title, command=lambda c=cid: self.sort_by(c))
@@ -7287,18 +7432,15 @@ class App(tk.Tk):
                 self.ps5u_btn.pack_forget()
                 self.exploit_btn.pack_forget()
                 self.exploit_dl_btn.pack_forget()
-        if any(tab == name for _k, tab, _t, _f in CONTROLLER_PADS):
-            self.pad_row.pack(fill="x", pady=(0, 8), before=self.list_wrap)
-        else:
-            self.pad_row.pack_forget()
-        for key, tab, _title, _fn in CONTROLLER_PADS:
-            lbl = self.pad_lbls[key]
-            if (name == tab) != bool(lbl.winfo_manager()):
-                if name == tab:
-                    lbl.pack(side="left", padx=(0, 24))
-                    self.refresh_pad(key, force=True)
-                else:
-                    lbl.pack_forget()
+        tab = name if name in PAD_TABS else None
+        if tab != self._pad_tab:
+            self._pad_tab = tab
+            if tab:
+                self.pad_row.pack(fill="x", before=self.panels)
+                self._show_pads([f"{PAD_TABS[tab]}: checking..."])
+                self.refresh_pads()
+            else:
+                self.pad_row.pack_forget()
 
     def _update_sidebar(self, tabs=True):
         self._side_user = False  # the re-selection below is the app's, not a click
@@ -8108,45 +8250,83 @@ class App(tk.Tk):
                          daemon=True).start()
 
     # ---- Controller status (maker tabs) ----------------------------------------------------
-    def refresh_pad(self, key, force=False):
-        """Check one CONTROLLER_PADS controller in a worker thread (opening HID devices can take
-        a moment) and show the result; repeats every PAD_REFRESH_MS while its tab is shown."""
-        _k, _tab, title, fn = next(p for p in CONTROLLER_PADS if p[0] == key)
-        lbl, var = self.pad_lbls[key], self.pad_vars[key]
-        job = self._pad_job.pop(key, None)
-        if job is not None:
-            try:
-                self.after_cancel(job)
-            except Exception:
-                pass
-        if not lbl.winfo_manager():
-            return  # its tab is closed: stop checking
-        if key in self._pad_busy:
+    def _show_pads(self, texts):
+        """One label per text."""
+        while len(self.pad_lbls) > len(texts):
+            self.pad_lbls.pop().destroy()
+        while len(self.pad_lbls) < len(texts):
+            lbl = ttk.Label(self.pad_box, style="CardMuted.TLabel", cursor="hand2")
+            lbl.bind("<Button-1>", lambda e: self.refresh_pads())
+            self.pad_lbls.append(lbl)
+        for lbl, text in zip(self.pad_lbls, texts):
+            lbl.config(text=text)
+        self._layout_pads()
+
+    def _layout_pads(self):
+        """As many controllers side by side as fit, the others on the next lines."""
+        if not self.pad_lbls:
             return
-        self._pad_busy.add(key)
-        if force and ": connected" not in var.get():
-            var.set(f"{title}: checking...")
+        widest = max(lbl.winfo_reqwidth() for lbl in self.pad_lbls) + 24
+        cols = max(1, self.pad_box.winfo_width() // widest)
+        for i, lbl in enumerate(self.pad_lbls):
+            lbl.grid(row=i // cols, column=i % cols, sticky="w", padx=(0, 24))
+
+    def _in_background(self, fn, done):
+        """Run fn() in a thread, then done(result) on the UI thread."""
         box = []
+        threading.Thread(target=lambda: box.append(fn()), daemon=True).start()
+
+        def wait():
+            if box:
+                done(box[0])
+            else:
+                self.after(150, wait)
+
+        self.after(150, wait)
+
+    def refresh_pads(self):
+        """Look for the open tab's controllers in a worker thread (opening HID devices can take
+        a moment) and show them; repeats every PAD_REFRESH_MS while such a tab is open."""
+        if self._pad_job is not None:
+            self.after_cancel(self._pad_job)
+            self._pad_job = None
+        tab = self._pad_tab
+        if tab is None or self._pad_busy:
+            return  # no such tab open: stop checking
+        self._pad_busy = True
 
         def work():
             try:
-                box.append(fn())
+                return controller_statuses(tab)
             except Exception as e:  # never let the check take the app down
-                box.append(ControllerStatus(title=title,
-                                            note=f"check failed ({e.__class__.__name__})"))
+                return [ControllerStatus(title=PAD_TABS[tab],
+                                         note=f"check failed ({e.__class__.__name__})")]
 
-        threading.Thread(target=work, daemon=True).start()
-
-        def wait():
-            if not box:
-                self.after(150, wait)
+        def done(pads):
+            self._pad_busy = False
+            if tab != self._pad_tab:  # another tab was opened meanwhile: check that one
+                self.refresh_pads()
                 return
-            self._pad_busy.discard(key)
-            var.set(box[0].short())
-            if lbl.winfo_manager():
-                self._pad_job[key] = self.after(PAD_REFRESH_MS, lambda: self.refresh_pad(key))
+            self._show_pads([p.short() for p in pads] or [f"{PAD_TABS[tab]}: none connected"])
+            self._pad_job = self.after(PAD_REFRESH_MS, self.refresh_pads)
 
-        self.after(150, wait)
+        self._in_background(work, done)
+
+    def copy_pad_details(self):
+        """Put controller_report() on the clipboard."""
+        def work():
+            try:
+                return controller_report()
+            except Exception as e:
+                return f"Controller check failed: {e!r}"
+
+        def done(text):
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.pad_copy.config(text="Copied")
+            self.after(2000, lambda: self.pad_copy.config(text="Copy details"))
+
+        self._in_background(work, done)
 
     # ---- PS5Upload (Sony tab) ------------------------------------------------------------
     def _ps5u_opts(self) -> dict:
