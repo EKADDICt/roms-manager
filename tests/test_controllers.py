@@ -101,7 +101,8 @@ ck("SN30 Pro written without a space", mode(0x045E, 0x02E0, XBT, 2, MAC, "8BitDo
 ck("battery feature answers on the third try", mode(0x2DC8, 0x6001, "", 1, "", "", sn30(70), flaky=2) == ["8BitDo SN30 Pro: USB, 70%"])
 ck("a real Xbox pad is not an 8BitDo", mode(0x045E, 0x02E0, XBT, 2, "9c aa1b000001".replace(" ", ""), "Xbox Wireless Controller") == [])
 ck("a plain Xbox 360 pad on USB is not an 8BitDo", mode(0x045E, 0x028E, X360, 1, "", "Controller") == [])
-ck("a real Switch Pro is not an 8BitDo", mode(0x057E, 0x2009, "Pro Controller", 2, "98b6e9000001", "Pro Controller") == [])
+ck("a Switch-mode pad with another address is listed without the 8BitDo name",
+   mode(0x057E, 0x2009, "Pro Controller", 2, "98b6e9000001", "Pro Controller") == ["Switch controller: Bluetooth, no battery report"])
 fake = FakeHid([dev(0x054C, 0x05C4, b"p", "Wireless Controller", 2, serial=MAC)])
 ck("an SN30 in macOS mode is not a PS4 controller", shown("Sony", fake) == [], shown("Sony", fake))
 ck("address from the serial number, with or without colons",
@@ -110,7 +111,8 @@ ck("a USB serial number is not an address", real_identity(dev(1, 1, b"p", serial
 
 # ---- report to copy
 text = ro.controller_report(FakeHid(devs + [dev(0x1234, 0x0001, b"q", "Mystery Pad")]))
-ck("report: every pad, the unknown one too, not the mouse", len(text.splitlines()) == 6
+ck("report: every pad, the unknown one too, not the mouse", len([l for l in text.splitlines() if l[0] != " "]) == 6
+   and text.count("battery check:") == 2  # the Bluetooth ones
    and '1234:0001, USB, usage 1/5, name "Mystery Pad"' in text and "recognised as: nothing" in text
    and "046D" not in text, text)
 ck("report: no full address", "e417d8," in text and "e417d8000001" not in text, text)
@@ -131,7 +133,12 @@ if sys.platform == "win32":
             got = ro._win_pad_identity("\\\\?\\" + "#".join(parts) + "#" + G)
             if not (isinstance(got, tuple) and len(got) == 2 and re.fullmatch(r"([0-9a-f]{12})?", got[0])):
                 ck(f"device tree lookup of {line}", False, got)
+            level = ro._win_battery("\\\\?\\" + "#".join(parts) + "#" + G)
+            if not (level is None or 0 < level <= 100):
+                ck(f"Windows battery of {line}", False, level)
     ck("device tree lookup of every present device", n > 5, n)
+    slots = ro._xinput_batteries()
+    ck("X-input batteries: at most four", len(slots) <= 4 and all(len(x) == 2 for x in slots), slots)
     # names read by the app against the same property read by PowerShell
     import ctypes
     cfg, named = ctypes.WinDLL("cfgmgr32"), 0

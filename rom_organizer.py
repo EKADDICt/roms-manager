@@ -5267,12 +5267,15 @@ class ControllerStatus:
     note: str = ""                # why the battery is unknown, or why nothing was found
     title: str = "Controller"     # label prefix: "PS4 controller", "8BitDo SN30 Pro"
     approx: bool = False          # the pad only reports coarse steps: "about 75%"
+    level: str = ""               # "low" / "medium"... when that is all Windows says (X-input)
 
     def label(self) -> str:
         t = self.title
         if not self.connected:
             return f"{t}: {self.note or 'not connected'}"
         via = f" ({self.connection})" if self.connection else ""
+        if self.battery is None and self.level:
+            return f"{t}: connected{via}, battery {self.level}"
         if self.battery is None:
             return f"{t}: connected{via}, battery unknown" + (
                 f" - {self.note}" if self.note else "")
@@ -5287,6 +5290,8 @@ class ControllerStatus:
         if not self.connected:
             return f"{t}: {self.note or 'not connected'}"
         via = self.connection or "connected"
+        if self.battery is None and self.level:
+            return f"{t}: {via}, battery {self.level}"
         if self.battery is None:
             return f"{t}: {via}, {self.note or 'battery unknown'}"
         state = " full" if self.full else " charging" if self.charging else ""
@@ -5334,9 +5339,9 @@ def ds4_battery_from_report(report) -> tuple[str, int, bool, bool] | None:
 #   real_name = the name it paired with, or its own USB product name
 # In X-input mode Windows calls every pad "Bluetooth XINPUT compatible input device" (045E:02E0)
 # or "Controller (XBOX 360 For Windows)" (045E:028E), so product_string alone can't tell an SN30.
-def _win_pad_identity(path) -> tuple[str, str]:
-    """(mac, real name) of a HID device path on Windows, "" for what isn't known. Walks up the
-    device tree to the Bluetooth / USB device itself (cfgmgr32), then looks up the paired name."""
+def _win_ancestors(path):
+    """(cfgmgr32, node, device id in capitals) of a HID device path on Windows and of up to four
+    devices above it: its Bluetooth or USB device is one of those."""
     import ctypes
     from ctypes import byref, wintypes
     path = path.decode("utf-8", "replace") if isinstance(path, bytes) else str(path)
@@ -5345,21 +5350,69 @@ def _win_pad_identity(path) -> tuple[str, str]:
     cfg = ctypes.WinDLL("cfgmgr32")
     node = wintypes.DWORD()
     if cfg.CM_Locate_DevNodeW(byref(node), ctypes.c_wchar_p(inst), 0):
-        return "", ""
+        return
     for _ in range(5):
         buf = ctypes.create_unicode_buffer(400)
         if cfg.CM_Get_Device_IDW(node, buf, 400, 0):
-            break
-        dev_id = buf.value.upper()
+            return
+        yield cfg, node, buf.value.upper()
+        if cfg.CM_Get_Parent(byref(node), node, 0):
+            return
+
+
+def _win_pad_identity(path) -> tuple[str, str]:
+    """(mac, real name) of a HID device path on Windows, "" for what isn't known. Walks up the
+    device tree to the Bluetooth / USB device itself (cfgmgr32), then looks up the paired name."""
+    for cfg, node, dev_id in _win_ancestors(path):
         m = re.search(r"&([0-9A-F]{12})_C|DEV_([0-9A-F]{12})", dev_id)
         if dev_id.startswith("BTH") and m:
             mac = (m[1] or m[2]).lower()
             return mac, _win_paired_name(mac)
         if dev_id.startswith("USB\\") and not re.search(r"&(MI|IG)_", dev_id):
             return "", _win_bus_name(cfg, node)
-        if cfg.CM_Get_Parent(byref(node), node, 0):
-            break
     return "", ""
+
+
+def _win_battery(path) -> int | None:
+    """The battery percent Windows itself keeps for a Bluetooth device (the one its Bluetooth
+    settings page shows), None when it has none."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import byref, wintypes
+    # the Bluetooth battery property: a byte, 0-100
+    key = (ctypes.c_ubyte * 20)(*uuid.UUID("104ea319-6ee2-4701-bd47-8ddbf425bbe5").bytes_le,
+                                2, 0, 0, 0)
+    try:
+        for cfg, node, dev_id in _win_ancestors(path):
+            if not dev_id.startswith(("HID\\", "BTH")):
+                break  # past the pad: the PC's own Bluetooth adapter or USB bus
+            buf, size, kind = ctypes.c_ubyte(), wintypes.ULONG(1), wintypes.ULONG()
+            failed = cfg.CM_Get_DevNode_PropertyW(node, byref(key), byref(kind), byref(buf),
+                                                  byref(size), 0)
+            if not failed and kind.value == 3 and 0 < buf.value <= 100:  # 3 = DEVPROP_TYPE_BYTE
+                return buf.value
+    except Exception:
+        pass
+    return None
+
+
+def _xinput_batteries() -> list[tuple[int, int]]:
+    """(battery type, level 0-3) of every connected X-input controller, from Windows."""
+    if sys.platform != "win32":
+        return []
+    import ctypes
+    try:
+        dll = ctypes.WinDLL("xinput1_4")
+        out = []
+        for slot in range(4):
+            info, state = (ctypes.c_ubyte * 2)(), (ctypes.c_uint32 * 4)()  # XINPUT_STATE: 16 bytes
+            if dll.XInputGetState(slot, state) == 0:
+                failed = dll.XInputGetBatteryInformation(slot, 0, info)  # 0 = the pad itself
+                out.append((255, 0) if failed else (info[0], info[1]))
+        return out
+    except Exception:
+        return []
 
 
 def _win_bus_name(cfg, node) -> str:
@@ -5584,6 +5637,9 @@ EIGHTBITDO_MODELS = [
 EIGHTBITDO_UNKNOWN = ("Other", "controller")  # an 8BitDo pad that is newer than this list
 # ...or one whose address is 8BitDo's but whose mode hides the model: most are Nintendo-style
 EIGHTBITDO_HIDDEN = ("Nintendo", "controller")
+# ...or one in Switch mode over Bluetooth whose address isn't 8BitDo's: that, or a real Switch
+# Pro Controller. Nothing tells them apart, and the battery is read the same way.
+SWITCH_PAD = ("Nintendo", "Switch controller")
 EIGHTBITDO_IDS = {(EIGHTBITDO_VID, pid): (tab, name)
                   for tab, name, _rx, pids in EIGHTBITDO_MODELS for pid in pids}
 # The first pads (2013-2017) used other companies' vendor numbers: exact id pairs only.
@@ -5618,12 +5674,22 @@ EIGHTBITDO_FULL_REPORT = 34
 # (0x30, 0x31) and command-reply (0x21) reports hold the battery in byte 2: bits 5-7 = level 0-4,
 # bit 4 = charging (Linux hid-nintendo, SDL_hidapi_switch.c). The only battery route found for pads
 # such as the original SN30. By default the pad sends short 0x3F reports without it, so ask for its
-# device info (command 0x02): the reply has it, and the report mode a game relies on stays as is.
+# device info (command 0x02), whose reply has it. A pad that doesn't answer that, or leaves the
+# level blank, is switched to full reports (command 0x03, what games do; the way that is known to
+# work with an 8BitDo Lite 2 on Windows) for a moment and then put back.
 SWITCH_BATTERY_REPORTS = {0x21, 0x30, 0x31}
 SWITCH_BATTERY_BYTE = 2
 SWITCH_NO_RUMBLE = bytes((0x00, 0x01, 0x40, 0x40)) * 2
 # output report 0x01, packet number, rumble, command; 49 bytes over Bluetooth
-SWITCH_INFO_REQUEST = (bytes((0x01, 0x00)) + SWITCH_NO_RUMBLE + bytes((0x02,))).ljust(49, b"\0")
+def _switch_request(*command) -> bytes:
+    return (bytes((0x01, 0x00)) + SWITCH_NO_RUMBLE + bytes(command)).ljust(49, b"\0")
+
+
+SWITCH_INFO_REQUEST = _switch_request(0x02)
+SWITCH_FULL_REPORTS = _switch_request(0x03, 0x30)
+SWITCH_SHORT_REPORTS = _switch_request(0x03, 0x3F)
+SWITCH_RECHECK_S = 60  # after a switch to full reports: not again for this long
+_switch_last = {}  # device path -> (time, battery or None) of the last such switch
 
 
 @dataclass
@@ -5665,7 +5731,8 @@ def switch_battery_from_report(report) -> tuple[int, bool, bool] | None:
 
 def eightbitdo_model(info) -> tuple[str, str] | None:
     """(tab, model name) of a HID device from hidapi's enumerate, None when it isn't an 8BitDo
-    pad (another maker's, or an 8BitDo keyboard, mouse, adapter or receiver)."""
+    pad (another maker's, or an 8BitDo keyboard, mouse, adapter or receiver). SWITCH_PAD for one
+    that may be."""
     vid, pid = info.get("vendor_id", 0), info.get("product_id", 0)
     prod = (info.get("product_string") or "").strip().lower()
     maker = (info.get("manufacturer_string") or "").lower()
@@ -5686,6 +5753,8 @@ def eightbitdo_model(info) -> tuple[str, str] | None:
     known = EIGHTBITDO_IDS.get((vid, pid))
     if known:
         return known
+    if not ours and (vid, pid) == (0x057E, 0x2009) and info.get("bus_type") == 2:
+        return SWITCH_PAD
     if not ours or (vid == EIGHTBITDO_VID and pid in EIGHTBITDO_NOT_PADS) or re.search(
             r"rece?ie?ver", prod):
         return None
@@ -5740,42 +5809,102 @@ def _eightbitdo_read_battery(hid, info, st, how, reads, timeout_ms):
             pass
 
 
-def _switch_read_battery(hid, info, st, timeout_ms, tries=2, max_reads=60):
+def _switch_send(dev, request) -> bool:
+    """Send a request; False when the computer refuses it."""
+    if dev.write(request) >= 0:
+        return True
+    # Windows wants exactly the length the pad declares, which a copy of the Switch pad may set
+    # lower than 49: hidapi fills a short packet up to it
+    return dev.write(request.rstrip(b"\0")) >= 0
+
+
+def _switch_wait_battery(dev, timeout_ms, max_reads=60):
+    """The first battery level that arrives within timeout_ms, or None. A blank one (0, not
+    charging: also what a pad that doesn't fill it in sends) only if no other comes."""
+    end, blank = time.monotonic() + timeout_ms / 1000, None
+    for _ in range(max_reads):  # short reports can come in between while buttons are used
+        left = int((end - time.monotonic()) * 1000)
+        rep = dev.read(64, left) if left > 0 else None
+        if not rep:
+            break
+        got = switch_battery_from_report(rep)
+        if got and (got[0] or got[1]):
+            return got
+        blank = blank or got
+    return blank
+
+
+def _switch_read_battery(hid, info, st, timeout_ms):
     """Fill in the battery of `st`, a pad in Switch mode over Bluetooth, or its note. Takes at
-    most about (tries + 1) * timeout_ms."""
+    most about 5 * timeout_ms."""
     try:
         dev = hid.device()
         dev.open_path(info["path"])
     except Exception:
         st.note = "in use by another program"
         return
+    got, switched, streaming = None, False, False
+    known = lambda: bool(got and (got[0] or got[1]))
     try:
-        st.note = "no battery report"
-        for attempt in range(tries + 1):
-            if attempt:  # the first round only listens: a game may have full reports on already
-                dev.write(SWITCH_INFO_REQUEST)
-            end = time.monotonic() + timeout_ms / 1000
-            for _ in range(max_reads):  # short reports can come in between while buttons are used
-                left = int((end - time.monotonic()) * 1000)
-                rep = dev.read(64, left) if left > 0 else None
-                if not rep:
-                    break
-                got = switch_battery_from_report(rep)
-                if not got:
-                    continue
-                if got[0] == 0 and not got[1]:  # also what a pad that leaves the byte blank sends
-                    st.note = "battery empty or not reported"
-                else:
-                    st.battery, st.charging, st.full = got
-                    st.approx, st.note = True, ""
-                return
+        # first only listen: a game may have full reports on already
+        for request in (None, SWITCH_INFO_REQUEST, SWITCH_INFO_REQUEST):
+            if request:
+                _switch_send(dev, request)
+            got = _switch_wait_battery(dev, timeout_ms)
+            if got:
+                streaming = request is None
+                break
+        if not known() and not streaming:  # never touch the mode of a pad that a game is using
+            when, last = _switch_last.get(info["path"], (None, None))
+            if when is not None and time.monotonic() - when < SWITCH_RECHECK_S:
+                got = last or got
+            else:
+                for _ in range(2):
+                    switched = _switch_send(dev, SWITCH_FULL_REPORTS) or switched
+                    got = _switch_wait_battery(dev, timeout_ms) or got
+                    if known():
+                        break
+                _switch_last[info["path"]] = time.monotonic(), got
+        if known():
+            st.battery, st.charging, st.full = got
+            st.approx = True
+        elif got:
+            st.note = "battery empty or not reported"
+        else:
+            st.note = "no battery report"
     except Exception as e:
         st.note = f"read failed ({e.__class__.__name__})"
     finally:
         try:
+            if switched:
+                _switch_send(dev, SWITCH_SHORT_REPORTS)
+        except Exception:
+            pass
+        try:
             dev.close()
         except Exception:
             pass
+
+
+XINPUT_LEVELS = ("empty", "low", "medium", "full")
+
+
+def _windows_battery(info, infos, st, mode):
+    """Fill in the battery of `st`, a Bluetooth pad that couldn't be asked directly, from what
+    Windows knows about it."""
+    percent = _win_battery(info["path"])
+    if percent is not None:
+        st.battery, st.note = percent, ""
+        return
+    if mode != "X-input":
+        return
+    # Windows doesn't say which X-input controller is which pad: only sure when there is one
+    pads = _xinput_batteries()
+    if len(pads) == 1 and pads[0][0] in (2, 3) and pads[0][1] < 4:  # 2, 3 = runs on batteries
+        others = [d for d in _one_per_pad([d for d in infos if _is_gamepad(d)])
+                  if d["path"] != info["path"] and d.get("vendor_id") == 0x045E]
+        if not others:
+            st.level, st.note = XINPUT_LEVELS[pads[0][1]], ""
 
 
 def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
@@ -5791,7 +5920,8 @@ def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
             continue
         ids = info.get("vendor_id"), info.get("product_id")
         bus = info.get("bus_type")  # hidapi >= 0.14: 1 = USB, 2 = Bluetooth
-        st = EightBitDoStatus(connected=True, name=name, title=f"8BitDo {name}",
+        st = EightBitDoStatus(connected=True, name=name,
+                              title=name if (model_tab, name) == SWITCH_PAD else f"8BitDo {name}",
                               connection={1: "USB", 2: "Bluetooth"}.get(bus, ""))
         how = EIGHTBITDO_BATTERY.get(ids[1]) if ids[0] == EIGHTBITDO_VID else None
         mode = EIGHTBITDO_POSES.get(ids)
@@ -5807,6 +5937,8 @@ def eightbitdo_statuses(hid, tab=None, infos=None, reads: int = 6,
             st.note = "no battery info in this mode"
         else:
             st.note = "battery not reported"
+        if st.battery is None and bus == 2:
+            _windows_battery(info, infos, st, mode)
         out.append(st)
     return out
 
@@ -5841,6 +5973,51 @@ def controller_statuses(tab=TAB_ALL, hid=None, reads: int = 6,
     return out
 
 
+def _battery_trace(hid, info) -> str:
+    """What a Bluetooth pad and Windows answer when asked for the battery, for controller_report.
+    Report types, lengths and first bytes only: nothing in them identifies the pad."""
+    out = [f"Windows level {_win_battery(info['path'])}",
+           f"X-input (type, level) {_xinput_batteries()}"]
+    dev = None
+    try:
+        dev = hid.device()
+        dev.open_path(info["path"])
+
+        def heard(label):
+            seen, end = {}, time.monotonic() + 0.4
+            while len(seen) < 6 and (left := int((end - time.monotonic()) * 1000)) > 0:
+                rep = bytes(dev.read(64, left) or b"")
+                if not rep:
+                    break
+                seen.setdefault((rep[0], len(rep)), rep[1:3].hex())
+            out.append(f"{label}: " + (", ".join(
+                f"report {rid:02X} ({n} bytes) {head}" for (rid, n), head in seen.items())
+                or "nothing"))
+            return {rid for rid, _n in seen}
+
+        streaming = heard("listening") & SWITCH_BATTERY_REPORTS  # a game is using the pad
+        if (info.get("vendor_id"), info.get("product_id")) == (0x057E, 0x2009) and not streaming:
+            ask = lambda request: "sent" if _switch_send(dev, request) else "not sent"
+            heard(f"device info ({ask(SWITCH_INFO_REQUEST)})")
+            try:
+                heard(f"full reports ({ask(SWITCH_FULL_REPORTS)})")
+            finally:
+                _switch_send(dev, SWITCH_SHORT_REPORTS)
+        try:
+            described = b"\x05\x06\x09\x20" in bytes(dev.get_report_descriptor())
+            out.append(f"declares a battery: {'yes' if described else 'no'}")
+        except Exception:
+            pass
+    except Exception as e:
+        out.append(f"failed ({e.__class__.__name__}: {e})")
+    finally:
+        try:
+            dev.close()
+        except Exception:
+            pass
+    return "; ".join(out)
+
+
 def controller_report(hid=None) -> str:
     """What this computer says about each connected game pad, to report one that isn't
     recognised. No serial number or full Bluetooth address: only the maker part of it."""
@@ -5852,7 +6029,7 @@ def controller_report(hid=None) -> str:
         model = eightbitdo_model(d)
         if not (model or _is_gamepad(d)):
             continue
-        what = (f"8BitDo {model[1]}" if model else
+        what = (model[1] if model == SWITCH_PAD else f"8BitDo {model[1]}" if model else
                 DS4_PRODUCTS.get(d.get("product_id")) if d.get("vendor_id") == SONY_VID else None)
         bus = {1: "USB", 2: "Bluetooth"}.get(d.get("bus_type"), "unknown connection")
         lines.append(f"{d.get('vendor_id', 0):04X}:{d.get('product_id', 0):04X}, {bus}, "
@@ -5861,6 +6038,8 @@ def controller_report(hid=None) -> str:
                      f"maker \"{d.get('manufacturer_string') or ''}\", "
                      f"own name \"{d['real_name']}\", address {d['mac'][:6] or 'unknown'}, "
                      f"recognised as: {what or 'nothing'}")
+        if d.get("bus_type") == 2:
+            lines.append("    battery check: " + _battery_trace(hid, d))
     return "\n".join(lines) or "No game controller found"
 
 
