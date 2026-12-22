@@ -178,14 +178,19 @@ ck("Switch report: short report, impossible level, too short, empty: none",
    sb(SHORT) is None and sb(sw(0x30, 0xA0)) is None and sb([0x30, 0]) is None and sb([]) is None)
 
 class SwitchDev(FakeDev):
-    """Queued reports first, then answers a device-info request with `reply`."""
+    """Queued reports first, then answers a device-info request with `reply` and a request for
+    full reports with `full`. Refuses packets longer than `longest`, as Windows does."""
     def write(self, data):
         self.hid.written.append(bytes(data))
-        if self.hid.reply: self.hid.reports += [SHORT, self.hid.reply]
+        if len(data) > self.hid.longest: return -1
+        answer = {2: self.hid.reply, 3: self.hid.full if data[11:12] == b"\x30" else None}[data[10]]
+        if answer: self.hid.reports += [SHORT, answer]
         return len(data)
 class SwitchHid(FakeHid):
-    def __init__(self, devs, reports=(), reply=None, **kw):
-        super().__init__(devs, reports, **kw); self.reply, self.written = reply, []
+    def __init__(self, devs, reports=(), reply=None, full=None, longest=49, **kw):
+        super().__init__(devs, reports, **kw)
+        self.reply, self.full, self.longest, self.written = reply, full, longest, []
+        ro._switch_last.clear()
     def device(self): return SwitchDev(self)
 def swpad(name="8BitDo SN30", bus=2): return [dev(0x2009, 0x057E, name, bus=bus)]
 
@@ -203,7 +208,26 @@ s = first("Nintendo", SwitchHid(swpad(), reply=sw(0x21, 0)))
 ck("blank battery byte is not shown as 0%", s.battery is None and "empty or not reported" in s.short(), s.short())
 h = SwitchHid(swpad())
 s = first("Nintendo", h, timeout_ms=5)
-ck("no answer: says so, asked twice", "no battery report" in s.short() and len(h.written) == 2 and h.closed == 1, s.short())
+cmds = lambda h: [w[10:12].hex() for w in h.written]
+ck("no answer: says so, asked twice each way, back to short reports", "no battery report" in s.short()
+   and cmds(h) == ["0200", "0200", "0330", "0330", "033f"] and h.closed == 1, (s.short(), cmds(h)))
+h = SwitchHid(swpad(), full=sw(0x30, 0x60))
+s = first("Nintendo", h, timeout_ms=5)
+ck("no answer to device info: read from full reports, then put back", s.short() == "8BitDo SN30: Bluetooth, about 75%"
+   and cmds(h) == ["0200", "0200", "0330", "033f"], (s.short(), cmds(h)))
+h.written.clear()
+s = first("Nintendo", h, timeout_ms=5)
+ck("next check: remembered, mode not switched again", s.battery == 75 and "0330" not in cmds(h), (s.short(), cmds(h)))
+h = SwitchHid(swpad(), reply=sw(0x21, 0), full=sw(0x30, 0x40))
+s = first("Nintendo", h)
+ck("blank level in device info: read from full reports", s.battery == 50 and cmds(h) == ["0200", "0330", "033f"], (s.short(), cmds(h)))
+h = SwitchHid(swpad(), [sw(0x30, 0)] * 3)
+s = first("Nintendo", h)
+ck("a game has full reports on, level blank: mode left alone", s.battery is None and h.written == []
+   and "not reported" in s.short(), (s.short(), cmds(h)))
+h = SwitchHid(swpad(), reply=sw(0x21, 0x60), longest=12)
+s = first("Nintendo", h)
+ck("49 bytes refused: sent short for hidapi to fill up", s.battery == 75 and [len(w) for w in h.written] == [49, 11], s.short())
 s = first("Nintendo", SwitchHid(swpad(), busy=True))
 ck("Switch mode, held by another program", "in use by another program" in s.short(), s.short())
 s = first("Nintendo", FakeHid(swpad()))  # its device has no write()
@@ -211,8 +235,37 @@ ck("write fails: no crash", s.connected and "read failed" in s.short(), s.short(
 h = SwitchHid(swpad("8BitDo SN30 Pro", bus=1), reply=sw(0x21, 0x60))
 s = first("Nintendo", h)
 ck("Switch mode over USB: connection only, not opened", h.opened == [] and "no battery info in Switch mode" in s.short(), s.short())
-h = SwitchHid(swpad("Pro Controller"), reply=sw(0x21, 0x60))
-ck("a real Switch Pro Controller is never opened", ro.eightbitdo_statuses(h) == [] and h.opened == h.written == [])
+s = first("Nintendo", SwitchHid(swpad("Pro Controller"), reply=sw(0x21, 0x60)))
+ck("Switch mode, address not 8BitDo's: still listed, with its battery", s.short() == "Switch controller: Bluetooth, about 75%", s.short())
+ck("the same on USB: a real Switch Pro, not listed", ro.eightbitdo_statuses(SwitchHid(swpad("Pro Controller", bus=1))) == [])
+h = SwitchHid(swpad(), reply=sw(0x21, 0), full=sw(0x30, 0x60))
+t = ro.controller_report(h)
+ck("details: what the pad answers", "device info (sent): report 3F (12 bytes) 0000, report 21 (49 bytes) 0000" in t
+   and "full reports (sent): " in t and "report 30 (49 bytes) 0060" in t and cmds(h) == ["0200", "0330", "033f"], t)
+h = SwitchHid(swpad(), [sw(0x30, 0x60)] * 3)
+ck("details: pad used by a game is only listened to", "report 30" in ro.controller_report(h) and h.written == [])
+
+# ---- what Windows knows, when the pad itself can't be asked
+def windows(infos, percent=None, slots=(), **kw):
+    keep = ro._win_battery, ro._xinput_batteries
+    ro._win_battery, ro._xinput_batteries = lambda path: percent, lambda: list(slots)
+    try: return ro.eightbitdo_statuses(SwitchHid([], **kw), infos=infos)[0].short()
+    finally: ro._win_battery, ro._xinput_batteries = keep
+xpad = lambda path=b"p1", mac="e417d8000001", name="8BitDo SN30 GamePad", bus=2: dict(
+    dev(0x02E0, 0x045E, "Bluetooth XINPUT compatible input device", bus=bus, path=path),
+    usage_page=1, usage=5, mac=mac, real_name=name)
+dpad = dict(dev(0x2840, name="8BitDo SN30 GamePad", bus=2), mac="", real_name="")
+ck("percent kept by Windows, D-input", windows([dpad], 60) == "8BitDo SN30: Bluetooth, 60%")
+ck("percent kept by Windows, X-input", windows([xpad()], 40, [(2, 3)]) == "8BitDo SN30: Bluetooth, 40%")
+ck("percent kept by Windows, pad held by another program", windows([dict(d, mac="", real_name="") for d in swpad()], 70, busy=True)
+   == "8BitDo SN30: Bluetooth, 70%")
+ck("X-input level", windows([xpad()], None, [(3, 2)]) == "8BitDo SN30: Bluetooth, battery medium", windows([xpad()], None, [(3, 2)]))
+HINT = "8BitDo SN30: Bluetooth, battery only in Switch mode (Start + Y)"
+ck("X-input, Windows says wired or unknown: no level", {windows([xpad()], None, [(t, 3)]) for t in (0, 1, 255)} == {HINT})
+ck("two X-input slots: can't tell which", windows([xpad()], None, [(2, 3), (2, 1)]) == HINT)
+ck("another X-input pad connected: can't tell which",
+   windows([xpad(), xpad(b"p2", "9caa1b000001", "Xbox Wireless Controller")], None, [(2, 3)]) == HINT)
+ck("X-input level is not used in D-input mode", windows([dpad], None, [(2, 3)]) == HINT)
 infos = [dict(swpad("Wireless Gamepad")[0], mac="e417d8000001", real_name="Pro Controller")]
 s = ro.eightbitdo_statuses(SwitchHid([], reply=sw(0x21, 0x80)), infos=infos)[0]
 ck("known by its address only: battery too", s.short() == "8BitDo controller: Bluetooth, about 100%", s.short())

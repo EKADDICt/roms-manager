@@ -497,7 +497,12 @@ right away. It never changes a controller's settings.
   Bluetooth**: turn it on with **Start + Y** and pair it. It shows in steps of 25%, for example
   `8BitDo controller: Bluetooth, about 75%`: in that mode the pad speaks the Switch Pro Controller's
   protocol, which has five levels. "battery empty or not reported" means the pad sent a blank level.
-  To get it, the app sends the pad one status request per check; it changes no setting.
+  To get it, the app sends the pad a status request at each check. If that gives no level, it turns on
+  the pad's full reports for a moment, as games do, then puts it back, at most once a minute and
+  never while a game already uses them. No setting is saved in the pad.
+- **In the other Bluetooth modes** the app shows what Windows knows: the percentage from Windows'
+  Bluetooth settings, or in X-input mode `battery low / medium / full` when it is the only X-input
+  controller connected. If Windows has nothing, the SN30 shows "battery only in Switch mode".
 - **The 2.4G SN30 / SF30 can't show its battery:** its receiver plugs into the console, not a
   computer. Its light blinks red when the battery is low, blinks green while charging and stops
   blinking when full.
@@ -516,8 +521,11 @@ right away. It never changes a controller's settings.
   | macOS | "8BitDo controller", on the Nintendo tab | shows as a PS4 controller |
 
   Over Bluetooth it is recognised by its address, which starts with 8BitDo's own prefix (E4:17:D8).
+  A pad in Switch mode with another address shows as "Switch controller": it can be an 8BitDo pad or
+  a real Switch Pro Controller.
 - **Not listed, or under the wrong name?** Click **Copy details** at the right of the controller line
   and paste the text in an issue. It lists the ids and names of the connected game controllers,
+  and for Bluetooth ones what the pad and Windows answer about the battery (takes a few seconds),
   without serial numbers or full Bluetooth addresses.
 - Keyboards, mice, USB adapters and retro receivers are ignored.
 
@@ -645,7 +653,10 @@ app and runs `tests/smoke_exe.py` on the result.
   for Xbox: those are found only if the name they report matches. Recognising an SN30 in X-input, Switch and
   macOS mode relies on user reports of what Windows shows and on 8BitDo's registered address prefix.
   The Switch-mode battery follows SDL's and Linux's Switch drivers; whether the original SN30 fills
-  that level in is not confirmed (a level that never changes would mean it doesn't).
+  that level in is not confirmed (a level that never changes would mean it doesn't). Reading it from
+  full reports is reported to work with an 8BitDo Lite 2 on Windows 11
+  ([switch-controller-battery-windows](https://github.com/gustavosousa2208/switch-controller-battery-windows)).
+  Whether Windows gets a level from an SN30 in X-input mode is not confirmed either.
   The tests use made-up reports and device lists, also for several controllers at once.
 - **PS5Upload.** Tested against a stand-in for its engine API (version 13.1.x routes), not a
   real PS5Upload or PS5. Its API has no version in the URL and may change between releases.
