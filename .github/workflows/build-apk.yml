@@ -1,0 +1,113 @@
+name: Build Android .apk
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Add the APK to the release with this version, e.g. 0.8.0 (run Build Windows .exe for it first). Leave empty for a plain build."
+        required: false
+        default: ""
+
+permissions:
+  contents: write  # only used to attach the APK to a release
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || (inputs.version && format('v{0}', inputs.version)) || '' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # must be the same version as the Python inside the app (android/app/build.gradle)
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Test the Android Python code on this machine
+        run: |
+          out=$(python tests/test_android.py 2>&1) || { echo "$out"; exit 1; }
+          echo "$out" | grep -q "FAILURES: 0" || { echo "$out"; exit 1; }
+
+      # Without the ANDROID_KEYSTORE_BASE64 secret the APK gets a throwaway key: it installs, but
+      # can't update a copy signed with another key (see README, "Signing the APK").
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::notice::No signing secret: this APK can't update an installed copy, uninstall that first."
+          fi
+
+      - name: Build
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: gradle --no-daemon --stacktrace assembleRelease assembleDebug assembleDebugAndroidTest
+
+      - name: Collect the APK
+        run: |
+          mkdir -p dist
+          apk="NeonRomManager${RELEASE_TAG:+-$RELEASE_TAG}-android.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/$apk"
+          (cd dist && sha256sum "$apk" | tee SHA256SUMS-android.txt)
+          ls -lh dist
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs "dist/$apk"
+          { echo '## SHA256'; echo '```'; cat dist/SHA256SUMS-android.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: NeonRomManager-android
+          path: dist/
+          if-no-files-found: error
+
+      - name: Allow the emulator to use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Try it on an emulator (Android 14)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          working-directory: android
+          script: gradle --no-daemon connectedDebugAndroidTest
+
+      - name: Add it to the release
+        if: startsWith(env.RELEASE_TAG, 'v')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          prerelease: ${{ startsWith(env.RELEASE_TAG, 'v0.') }}
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS-android.txt
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: emulator-reports
+          path: android/app/build/reports/androidTests/
+          if-no-files-found: ignore
