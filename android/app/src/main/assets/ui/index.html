@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Neon Rom Manager</title>
+<style>
+:root{--bg:#0a0a14;--panel:#14142a;--text:#f2f0ff;--muted:#a19fc8;--border:#2c2a55;--accent:#c21b8c;
+ --button:#26244a;--field:#0f0f20;--select:#0d5d70;--warn:#ffd23f;--bad:#ff5c7a;--good:#3ff0b0;--cyan:#2fe6ff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--text);font:15px/1.4 Roboto,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+button,select,input{font:inherit;color:var(--text)}
+button{background:var(--button);border:0;border-radius:10px;padding:0 16px;min-height:44px}
+button:active{filter:brightness(1.3)} button:disabled{opacity:.4}
+button.main{background:var(--accent);color:#fff;font-weight:700}
+select,input[type=text],input[type=search]{width:100%;min-width:0;min-height:44px;background:var(--field);border:1px solid var(--border);border-radius:10px;padding:0 12px}
+:focus-visible{outline:2px solid var(--cyan);outline-offset:1px}
+header{padding:12px 16px 0} h1{font-size:19px;margin:0 0 8px;letter-spacing:.3px}
+.stripe{display:flex;gap:3px;height:3px}.stripe i{flex:1;border-radius:2px}
+main{flex:1;min-height:0;position:relative}
+.view{position:absolute;inset:0;overflow-y:auto;padding:12px 16px 20px;display:none}
+.view.on{display:block} #games.on{display:flex;flex-direction:column;padding-bottom:0}
+.card{background:var(--panel);border-radius:14px;padding:14px;margin-bottom:12px}
+.card h2{font-size:15px;margin:0 0 10px}
+.row{display:flex;gap:8px;align-items:center}.row>.grow{flex:1;min-width:0}
+.muted{color:var(--muted);font-size:13px}.path{overflow-wrap:anywhere}
+label.f{display:block;margin-top:12px}label.f>span{display:block;color:var(--muted);font-size:13px;margin-bottom:4px}
+label.c{display:flex;gap:12px;align-items:center;min-height:44px}
+input[type=checkbox]{appearance:none;flex:none;width:24px;height:24px;margin:0;border:2px solid var(--muted);border-radius:7px;background:var(--field)}
+input[type=checkbox]:checked{background:var(--accent) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='4'%3E%3Cpath d='M5 12l5 5 9-10'/%3E%3C/svg%3E") center/18px no-repeat;border-color:var(--accent)}
+.tabs{display:flex;gap:6px;overflow-x:auto;margin:0 -16px 8px;padding:0 16px;scrollbar-width:none;flex:none}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{white-space:nowrap;min-height:40px;padding:0 14px}.tabs button.on{background:var(--select);font-weight:700}
+#list{flex:1;min-height:0;overflow-y:auto;margin:0 -16px;border-top:1px solid var(--border)}
+.game{display:flex;align-items:center;border-bottom:1px solid #1e1d3c}
+.game.sel{background:#0d3947}
+.game .pick{padding:14px 6px 14px 16px;display:flex}
+.game .open{flex:1;min-width:0;background:none;border-radius:0;text-align:left;padding:9px 16px 9px 8px}
+.game b{display:block;font-weight:500;overflow-wrap:anywhere}
+.warn{color:var(--warn)}.dup{color:var(--warn)}.unknown{color:var(--bad)}.done{color:var(--good)}
+.empty{padding:36px 24px;text-align:center;color:var(--muted)}
+#busy{padding:8px 16px;background:var(--panel);border-top:1px solid var(--border)}
+#busy .bar{height:4px;background:#1e1d3c;border-radius:2px;overflow:hidden;margin-top:6px}
+#busy .bar i{display:block;height:100%;background:var(--accent);width:0}
+#busy .bar.wait i{width:30%;animation:w 1.2s infinite linear}@keyframes w{from{margin-left:-30%}to{margin-left:100%}}
+@media (prefers-reduced-motion:reduce){#busy .bar.wait i{animation:none;width:100%}}
+nav{display:flex;background:var(--panel);border-top:1px solid var(--border)}
+nav button{flex:1;background:none;border-radius:0;min-height:54px;color:var(--muted)}
+nav button.on{color:var(--text);font-weight:700;box-shadow:inset 0 3px var(--accent)}
+#sheet{position:fixed;inset:0;background:#000a;display:none;align-items:flex-end;justify-content:center;z-index:5}
+#sheet.on{display:flex}
+#box{background:var(--panel);width:100%;max-width:640px;max-height:92%;border-radius:18px 18px 0 0;display:flex;flex-direction:column}
+#box h2{font-size:17px;margin:0;padding:16px 16px 8px;overflow-wrap:anywhere}
+#body{overflow-y:auto;padding:0 16px 8px;white-space:pre-line;overflow-wrap:anywhere;min-height:0}
+#body>*{white-space:normal}#body pre{white-space:pre-wrap;font:13px/1.45 monospace;margin:0}
+#btns{display:flex;gap:8px;padding:12px 16px 16px;flex-wrap:wrap}#btns button{flex:1}
+.dir{display:block;width:100%;text-align:left;background:none;border-radius:0;border-bottom:1px solid var(--border);padding:10px 4px}
+.cover{height:210px;background:var(--field);border-radius:12px;display:flex;align-items:center;justify-content:center;color:var(--muted);text-align:center;padding:8px;margin-bottom:6px}
+.cover img{max-width:100%;max-height:100%}
+dl{margin:10px 0;display:grid;grid-template-columns:auto 1fr;gap:6px 14px}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media (min-width:760px){#sheet{align-items:center}#box{border-radius:18px}#sort,#tools{padding-left:max(16px,calc(50% - 340px));padding-right:max(16px,calc(50% - 340px))}}
+</style>
+</head>
+<body>
+<header><h1>Neon Rom Manager</h1><div class="stripe" aria-hidden="true"><i style="background:#ff2fb3"></i><i style="background:#2fe6ff"></i><i style="background:#ffd23f"></i><i style="background:#2fe6ff"></i><i style="background:#ff2fb3"></i></div></header>
+<main>
+ <section class="view on" id="games">
+  <div class="row" style="margin-bottom:8px;flex:none">
+   <button class="grow path" id="src" style="text-align:left;padding:6px 12px"></button>
+   <button class="main" id="scan">Scan</button>
+  </div>
+  <div class="tabs" id="tabs"></div>
+  <div class="row" style="margin-bottom:8px;flex:none">
+   <select id="side" class="grow" aria-label="System"></select>
+   <button id="filter">Filters</button>
+  </div>
+  <div class="row" style="margin-bottom:8px;flex:none">
+   <input type="search" id="search" class="grow" placeholder="Search games" aria-label="Search games">
+   <button id="all">Select all</button>
+  </div>
+  <div class="muted" id="count" style="margin-bottom:6px;flex:none"></div>
+  <div id="list"></div>
+ </section>
+ <section class="view" id="sort">
+  <div class="card"><h2>Where the games go</h2>
+   <label class="f"><span>Device</span><select data-o="profile"></select></label>
+   <p class="muted" id="note"></p>
+   <label class="c"><input type="checkbox" data-o="inplace">Sort the scanned folder in place</label>
+   <div id="dstrow"><div class="muted" id="dstlabel" style="margin:6px 0 4px"></div>
+    <button id="dst" class="path" style="width:100%;text-align:left;padding:6px 12px"></button></div>
+   <button id="card" style="margin-top:12px">Check the SD card</button>
+  </div>
+  <div class="card"><h2>How to sort</h2>
+   <label class="f"><span id="structlabel">Folders</span><select data-o="structure"></select></label>
+   <label class="f" id="moderow"><span>Files are</span><select data-o="mode"></select></label>
+   <label class="f"><span>Duplicates</span><select data-o="dup"></select></label>
+   <label class="f"><span>Rename files</span><select data-o="rename"></select></label>
+   <label class="c" id="makerrow" style="margin-top:8px"><input type="checkbox" data-o="maker">Group by manufacturer</label>
+   <label class="c" id="savesrow"><input type="checkbox" data-o="saves">Keep saves with moved ROMs</label>
+   <div id="sc64row"><label class="c"><input type="checkbox" data-o="pergame">One folder per game</label>
+    <label class="c"><input type="checkbox" data-o="savedirs">Create a saves folder next to each ROM</label></div>
+   <label class="c" id="pkgrow"><input type="checkbox" data-o="pkgname">Rename PlayStation .pkg files by title and ID</label>
+   <label class="c"><input type="checkbox" data-o="prune">Remove empty folders</label>
+   <label class="c"><input type="checkbox" data-o="extract">Extract .zip archives</label>
+   <label class="c" id="delrow"><input type="checkbox" data-o="delarch">Delete the archive after extracting</label>
+  </div>
+  <div class="card" id="arcade"><h2>Arcade sets</h2>
+   <div class="muted" id="arcstatus"></div>
+   <div class="row" style="margin-top:10px;flex-wrap:wrap"><button id="catver">catver.ini</button><button id="dat">MAME / FBNeo DAT</button><button id="arcclear">Clear</button></div>
+   <label class="f"><span>Category</span><select data-o="arc_category"></select></label>
+   <label class="c"><input type="checkbox" data-o="arc_working">Not-working games apart</label>
+   <label class="c"><input type="checkbox" data-o="arc_clones">Clones in a Clones subfolder</label>
+   <label class="c"><input type="checkbox" data-o="arc_nongames">BIOS, devices, gambling and quiz in _Non-games</label>
+  </div>
+  <div class="row"><button class="main grow" id="organize">Organize</button><button id="undo">Undo last</button></div>
+ </section>
+ <section class="view" id="tools">
+  <div class="card"><h2>Scanning</h2>
+   <label class="c"><input type="checkbox" data-o="recursive">Include subfolders</label>
+   <label class="c"><input type="checkbox" data-o="deep">Identify by file contents</label></div>
+  <div class="card"><h2>Game list</h2>
+   <div class="row" style="flex-wrap:wrap"><button id="dups">Find duplicates</button><button id="csv">Export CSV</button></div></div>
+  <div class="card"><h2>Covers</h2>
+   <label class="c"><input type="checkbox" data-o="covers_online">Look up covers online (libretro-thumbnails)</label>
+   <button id="covers">Covers for the whole list</button></div>
+  <div class="card"><h2>Nintendo Switch integrity check</h2>
+   <p class="muted" style="margin-top:0">Checks NSP and XCI files against Nintendo's signature and the hashes in the game's own metadata, with your own prod.keys.</p>
+   <div class="muted path" id="keys"></div>
+   <label class="c"><input type="checkbox" id="ncasort">Then move files into "Original" and "Modified or corrupted"</label>
+   <div class="row" style="flex-wrap:wrap"><button id="pickkeys">Choose prod.keys</button><button id="nca">Check Switch files</button></div></div>
+  <div class="card"><h2>Only in the Windows app</h2>
+   <p class="muted" style="margin:0">NSZ / XCZ compression, .7z and .rar archives, NxFileViewer, Send to PS5, the PS4 / PS5 exploit host and controller status.</p></div>
+  <p class="muted" id="version"></p>
+ </section>
+</main>
+<div id="busy" aria-live="polite"><div class="row"><span class="grow muted" id="status"></span><button id="stop" hidden>Stop</button></div><div class="bar" id="bar" hidden><i></i></div></div>
+<nav><button data-v="games" class="on">Games</button><button data-v="sort">Sort</button><button data-v="tools">Tools</button></nav>
+<div id="sheet"><div id="box" role="dialog" aria-modal="true" aria-labelledby="title"><h2 id="title"></h2><div id="body"></div><div id="btns"></div></div></div>
+<script>
+"use strict";
+// Text from files (names, titles) only ever goes through textContent.
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const waiting = {}; let seq = 0;
+window.__reply = (id, json) => { const w = waiting[id]; delete waiting[id]; if (!w) return; const r = JSON.parse(json); r.ok ? w[0](r.result) : w[1](new Error(r.error)); };
+const api = (method, args = {}) => new Promise((ok, bad) => { const id = String(++seq); waiting[id] = [ok, bad]; Native.call(id, method, JSON.stringify(args)); });
+
+let S = null, view = "games", listKey = "", loaded = 0, loading = false, filling = false;
+
+// ---- sheets: one at a time, the rest wait -------------------------------------------
+let onBackSheet = null; const queue = [];
+function show(title, fill, buttons, back) {
+  $("title").textContent = title; $("body").replaceChildren(); $("btns").replaceChildren();
+  typeof fill === "string" ? $("body").textContent = fill : fill($("body"));
+  for (const [text, fn, main] of buttons) { const b = el("button", main ? "main" : "", text); b.onclick = fn; $("btns").append(b); }
+  onBackSheet = back || close; $("sheet").classList.add("on"); $("body").scrollTop = 0;
+}
+function close() { $("sheet").classList.remove("on"); onBackSheet = null; const n = queue.shift(); if (n) n(); }
+function later(fn) { onBackSheet ? queue.push(fn) : fn(); }
+const say = (text, title = "Neon Rom Manager") => later(() => show(title, text, [["OK", close, 1]]));
+$("sheet").onclick = e => { if (e.target === $("sheet") && onBackSheet) onBackSheet(); };
+window.__back = () => { if (onBackSheet) { onBackSheet(); return true; } if (view !== "games") { go("games"); return true; } return false; };
+
+async function act(method, args) { try { const r = await api(method, args); await refresh(); return r; } catch (e) { say(e.message); await refresh(); } }
+async function ask(method, yes, args = {}) { // desktop yes / no questions
+  const r = await act(method, args);
+  if (r && r.confirm) later(() => show("Please confirm", r.confirm, [["Cancel", close], [yes, () => { close(); act(method, { ...args, yes: true }); }, 1]]));
+}
+
+// ---- folder and file picker --------------------------------------------------------
+async function pick(title, start, exts, done) {
+  if (!(await storage())) return;
+  const vols = await api("volumes");
+  const root = p => vols.find(v => p === v.path || p.startsWith(v.path + "/"));
+  const home = () => show(title, b => { if (!vols.length) b.append(el("p", "muted", "No storage found."));
+    for (const v of vols) { const d = el("button", "dir", v.name); d.append(el("div", "muted", v.path)); d.onclick = () => open(v.path); b.append(d); } }, [["Cancel", close]]);
+  const open = async p => {
+    let r; try { r = await api("browse", { path: p, exts }); } catch (e) { home(); return; }
+    const v = root(r.path), up = () => v && r.path !== v.path ? open(r.parent) : home();
+    show(title, b => {
+      b.append(el("p", "muted path", r.path));
+      const u = el("button", "dir", "\u2190 Up"); u.onclick = up; b.append(u);
+      for (const n of r.dirs) { const d = el("button", "dir", n); d.onclick = () => open(r.path + "/" + n); b.append(d); }
+      for (const n of r.files) { const d = el("button", "dir", n); d.style.color = "var(--cyan)"; d.onclick = () => { close(); done(r.path + "/" + n); }; b.append(d); }
+      if (!r.dirs.length && !r.files.length) b.append(el("p", "muted", exts ? "No matching files here." : "No folders in here."));
+    }, exts ? [["Cancel", close]] : [["Cancel", close], ["New folder", () => name(r.path)], ["Use this folder", () => { close(); done(r.path); }, 1]], up);
+  };
+  const name = p => { const i = el("input"); i.type = "text"; i.setAttribute("aria-label", "Folder name");
+    show("New folder", b => b.append(i), [["Cancel", () => open(p)], ["Create", async () => { if (!i.value.trim()) return; try { const r = await api("make_folder", { path: p, name: i.value.trim() }); open(r.path); } catch (e) { close(); say(e.message); } }, 1]], () => open(p)); i.focus(); };
+  start && root(start) ? open(start) : home();
+}
+async function storage() {
+  if (await api("has_storage")) return true;
+  later(() => show("Allow access to your files", "Sorting means reading, moving and renaming files in folders you choose, on this device and on SD cards. Android calls that \"All files access\".\n\nTap Continue, turn it on for Neon Rom Manager, then come back.", [["Not now", close], ["Continue", () => { close(); api("ask_storage"); }, 1]]));
+  return false;
+}
+
+// ---- drawing -----------------------------------------------------------------------
+function options(sel, values, value) {
+  const key = JSON.stringify(values); if (sel.dataset.key !== key) { sel.dataset.key = key; sel.replaceChildren(...values.map(([v, t]) => { const o = el("option", "", t); o.value = v; return o; })); }
+  if (sel.value !== value) sel.value = value;
+}
+const LABELS = { move: "Moved", copy: "Copied (originals stay)" };
+async function refresh() {
+  let s; try { s = await api("state"); } catch (e) { say(e.message); return; }
+  S = s; const o = s.options, busy = s.busy;
+  $("status").textContent = s.status; $("stop").hidden = !busy; $("stop").disabled = s.stopping;
+  $("bar").hidden = !busy; $("bar").classList.toggle("wait", !s.progress);
+  $("bar").firstChild.style.width = s.progress ? Math.min(100, 100 * s.progress[0] / Math.max(1, s.progress[1])) + "%" : "";
+  $("src").textContent = o.src || "Choose your ROMs folder";
+  $("tabs").replaceChildren(...s.tabs.filter(([t, n]) => !s.total || n || t === s.tab || t === "All").map(([t, n]) => { const b = el("button", t === s.tab ? "on" : "", s.total ? `${t} ${n}` : t); b.onclick = () => act("tab", { name: t }); return b; }));
+  options($("side"), s.side.map(x => [x.id, (x.level ? "\u2003" : "") + x.text]), s.side_sel);
+  const hid = s.hidden.region.length + s.hidden.type.length; $("filter").textContent = hid ? `Filters (${hid} off)` : "Filters";
+  $("all").textContent = s.selected ? "Clear" : "Select all"; $("all").disabled = !s.listed;
+  $("count").textContent = s.selected ? `${s.selected} selected` : s.count; $("count").hidden = !s.total;
+  for (const e of document.querySelectorAll("[data-o]")) {
+    const k = e.dataset.o; e.disabled = busy;
+    if (e.type === "checkbox") e.checked = o[k]; else options(e, s.choices[k].map(v => [v, LABELS[v] || v]), o[k]);
+  }
+  $("note").textContent = s.note; $("dstrow").hidden = o.inplace; $("moderow").hidden = o.inplace;
+  $("dstlabel").textContent = s.device ? "SD card" : "Library folder"; $("dst").textContent = o.dst || "Choose a folder";
+  $("structlabel").textContent = s.device ? "Subfolders" : "Folders"; $("card").hidden = !s.device;
+  $("makerrow").hidden = s.device; $("savesrow").hidden = !s.saves_apply; $("sc64row").hidden = !s.sc64;
+  $("pkgrow").hidden = s.device || !s.has_pkg; $("delrow").hidden = !o.extract;
+  $("arcade").hidden = s.device || !s.arcade; $("arcstatus").textContent = s.arcade_status;
+  $("organize").textContent = s.selected ? `Organize ${s.selected} selected` : s.listed ? `Organize ${s.listed} listed` : "Organize";
+  $("undo").disabled = !s.undo;
+  for (const id of ["scan", "organize", "dups", "covers", "csv", "card"]) $(id).disabled = busy;
+  $("keys").textContent = s.keys ? "Keys: " + s.keys : "No keys chosen yet.";
+  $("nca").disabled = busy || !s.keys || !s.switch; $("nca").textContent = s.switch ? `Check ${s.switch} Switch file${s.switch > 1 ? "s" : ""}` : "No Switch files listed";
+  $("version").textContent = "Neon Rom Manager " + s.version + " for Android. No ads, no account; it only goes online for covers, if you turn that on.";
+  for (const [kind, title, text] of s.alerts) say(text, title);
+  for (const [title, text] of s.reports) later(() => show(title, b => b.append(el("pre", "", text)), [["OK", close, 1]]));
+  const key = JSON.stringify([s.total, s.listed, s.tab, s.side_sel, s.sort, s.hidden, o, s.count, busy]);
+  if (key !== listKey) { listKey = key; await fill(true); }
+}
+async function fill(fresh) {
+  if (loading) { if (fresh) filling = true; return; }
+  loading = true;
+  try {
+    const n = fresh ? Math.max(100, loaded) : 100, top = $("list").scrollTop;
+    const r = await api("rows", { offset: fresh ? 0 : loaded, limit: n });
+    const nodes = r.rows.map(game);
+    if (fresh) { $("list").replaceChildren(...nodes); loaded = nodes.length; $("list").scrollTop = top;
+      if (!r.total) $("list").append(el("div", "empty", S.total ? "No games match. Check the tab, system, search and filters." : S.options.src ? "Tap Scan to find your games." : "Choose the folder that holds your ROMs, then tap Scan.")); }
+    else { $("list").append(...nodes); loaded += nodes.length; }
+  } finally { loading = false; }
+  if (filling) { filling = false; await fill(true); }
+}
+function game(r) {
+  const d = el("div", "game" + (r.sel ? " sel" : "")), l = el("label", "pick"), c = el("input"); c.type = "checkbox"; c.checked = r.sel; c.setAttribute("aria-label", "Select " + r.name);
+  c.onchange = async () => { d.classList.toggle("sel", c.checked); await act("select", { ids: [r.id], on: c.checked }); };
+  l.append(c); const b = el("button", "open"); b.append(el("b", "", r.name), el("div", "muted", [r.system, r.region, r.size].filter(Boolean).join(" \u00b7 ")));
+  if (r.status) b.append(el("div", "muted " + r.tag, r.status));
+  b.onclick = () => details(r.id); d.append(l, b); return d;
+}
+$("list").onscroll = () => { const l = $("list"); if (S && loaded < S.listed && l.scrollTop + l.clientHeight > l.scrollHeight - 900) fill(false); };
+
+async function details(id) {
+  let d; try { d = await api("detail", { uid: id }); } catch (e) { say(e.message); return; }
+  const cov = el("div", "cover"), src = el("div", "muted"); let shown = true;
+  const put = (uri, text) => { if (uri) { const i = el("img"); i.src = uri; i.alt = "Cover"; cov.replaceChildren(i); } else cov.textContent = text; };
+  const find = async force => { put("", "Looking for a cover..."); try { const r = await api("cover", { uid: id, force }); if (shown) { put(r.cover, "No cover"); src.textContent = r.text; } } catch (e) { put("", e.message); } };
+  const again = () => { shown = false; close(); details(id); };
+  later(() => show(d.title || d.name, b => {
+    b.append(cov, src); const dl = el("dl"); dl.append(el("dt", "", "File"), el("dd", "", d.name));
+    for (const [k, v] of d.info) dl.append(el("dt", "", k), el("dd", "", v)); b.append(dl);
+    const f = el("label", "f"); f.append(el("span", "", "System")); const s = el("select"); options(s, (d.systems.includes(d.system) ? [] : [d.system]).concat(d.systems).map(x => [x, x]), d.system); s.disabled = S.busy;
+    s.onchange = async () => { await act("assign", { ids: [id], system: s.value }); again(); }; f.append(s); b.append(f);
+  }, [["Find cover", () => find(true)], ["Cover from file", () => { shown = false; close(); pick("Choose an image", d.info.find(x => x[0] === "Folder")[1], [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"], async p => { await act("set_cover", { uid: id, path: p }); details(id); }); }],
+      ...(d.cover ? [["Remove cover", async () => { await act("remove_cover", { uid: id }); again(); }]] : []), ["Close", () => { shown = false; close(); }, 1]], () => { shown = false; close(); }));
+  d.cover ? put(d.cover) : find(false);
+}
+
+// ---- taps --------------------------------------------------------------------------
+function go(v) { view = v; for (const s of document.querySelectorAll(".view")) s.classList.toggle("on", s.id === v); for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.v === v); }
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => go(b.dataset.v);
+for (const e of document.querySelectorAll("[data-o]")) e.onchange = () => act("set", { name: e.dataset.o, value: e.type === "checkbox" ? e.checked : e.value });
+$("src").onclick = () => S.busy || pick("Your ROMs folder", S.options.src, null, async p => { await act("set", { name: "src", value: p }); act("scan"); });
+$("dst").onclick = () => S.busy || pick(S.device ? "Your SD card" : "Library folder", S.options.dst, null, p => act("set", { name: "dst", value: p }));
+$("scan").onclick = async () => { if (!S.options.src) return $("src").onclick(); if (await storage()) act("scan"); };
+$("stop").onclick = () => act("stop");
+$("side").onchange = () => act("system", { iid: $("side").value });
+$("all").onclick = async () => { await act("select", { every: !S.selected }); fill(true); };
+let typing; $("search").oninput = () => { clearTimeout(typing); typing = setTimeout(() => act("set", { name: "search", value: $("search").value }), 250); };
+$("filter").onclick = () => { const hid = { region: new Set(S.hidden.region), type: new Set(S.hidden.type) };
+  show("Show these games", b => { const sort = el("label", "f"); sort.append(el("span", "", "Sort by")); const s = el("select"); options(s, [["name", "Name"], ["system", "System"], ["region", "Region"], ["size", "Size"], ["dest", "Output folder"], ["status", "Status"]], S.sort[0]); s.onchange = () => act("sort", { col: s.value }); sort.append(s); b.append(sort);
+    for (const w of ["region", "type"]) { b.append(el("h2", "", w === "region" ? "Region" : "Type")); b.lastChild.style.padding = "16px 0 0";
+      for (const v of S.filters[w]) { const l = el("label", "c"), c = el("input"); c.type = "checkbox"; c.checked = !hid[w].has(v); c.onchange = () => { c.checked ? hid[w].delete(v) : hid[w].add(v); act("filter", { which: w, hidden: [...hid[w]] }); }; l.append(c, v); b.append(l); } } },
+    [["Show everything", async () => { close(); await act("filter", { which: "region", hidden: [] }); act("filter", { which: "type", hidden: [] }); }], ["Done", close, 1]]); };
+$("card").onclick = () => act("check_card"); $("organize").onclick = () => ask("organize", "Organize"); $("undo").onclick = () => ask("undo", "Undo");
+$("dups").onclick = () => act("duplicates"); $("csv").onclick = () => act("export_csv"); $("covers").onclick = () => ask("all_covers", "Continue");
+$("catver").onclick = () => pick("Choose catver.ini", "", [".ini"], p => act("arcade_file", { kind: "catver", path: p }));
+$("dat").onclick = () => pick("Choose a MAME or FBNeo DAT", "", [".dat", ".xml"], p => act("arcade_file", { kind: "dat", path: p }));
+$("arcclear").onclick = () => act("arcade_clear");
+$("pickkeys").onclick = () => pick("Choose prod.keys", "", [".keys", ".txt"], p => act("set_keys", { path: p }));
+$("nca").onclick = () => { const sort = $("ncasort").checked, n = S.switch; if (!sort) return act("nca_check");
+  show("Please confirm", `Check ${S.selected ? "the selected Switch files" : n + " Switch file(s)"}, then move each into an "Original" or "Modified or corrupted" folder next to where it is now?\n\nUndo last puts them back.`, [["Cancel", close], ["Check and sort", () => { close(); act("nca_check", { sort: true }); }, 1]]); };
+
+(async function tick() { await refresh(); setTimeout(tick, S && S.busy ? 400 : 1500); })();
+</script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+plugins {
+    id "com.android.application"
+    id "com.chaquo.python"
+}
+
+// The app is the desktop program itself: rom_organizer.py from the top of the repository,
+// copied next to bridge.py at build time so there is only one copy to maintain.
+def desktop = file("../../rom_organizer.py")
+def shared = layout.buildDirectory.dir("desktop-python").get().asFile
+copy {
+    from desktop
+    into shared
+}
+def appVersion = (desktop.getText("UTF-8") =~ /(?m)^APP_VERSION = "([\d.]+)"/)[0][1]
+def v = (appVersion.tokenize(".")*.toInteger() + [0, 0, 0]).take(3)
+
+android {
+    namespace "io.github.ekaddict.neonrommanager"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "io.github.ekaddict.neonrommanager"
+        minSdk 30       // Android 11: the first with "All files access", which sorting needs
+        targetSdk 34
+        versionCode v[0] * 10000 + v[1] * 100 + v[2]
+        versionName appVersion
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters "arm64-v8a", "x86_64"   // phones and handhelds; emulators and Chromebooks
+        }
+    }
+
+    signingConfigs {
+        // Android only installs an update signed with the same key as the installed app.
+        // Without these (see README, "Signing the APK") a throwaway debug key is used.
+        if (System.getenv("ANDROID_KEYSTORE")) {
+            own {
+                storeFile file(System.getenv("ANDROID_KEYSTORE"))
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.findByName("own") ?: signingConfigs.debug
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.13"
+        pip {
+            // the newest builds of these for Android's Python 3.13
+            install "pillow==11.0.0"         // covers
+            install "pycryptodome==3.21.0"   // Switch icons and the integrity check
+        }
+    }
+    sourceSets {
+        main {
+            srcDir shared
+        }
+    }
+}
+
+dependencies {
+    androidTestImplementation "androidx.test:runner:1.6.2"
+    androidTestImplementation "androidx.test:core:1.6.1"
+    androidTestImplementation "junit:junit:4.13.2"
+}

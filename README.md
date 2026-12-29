@@ -20,6 +20,7 @@ switch to the renamed build.
 - [Supported consoles](#supported-consoles)
 - [Supported file formats](#supported-file-formats)
 - [Download (Windows)](#download-windows)
+- [Android (APK)](#android-apk)
 - [Run from source](#run-from-source)
 - [What it does](#what-it-does)
 - [Nintendo Switch](#nintendo-switch)
@@ -198,6 +199,48 @@ releases are marked pre-release. The build needs no Python, and it already inclu
 Pillow and pycryptodome. Because the .exe is not code-signed, Windows SmartScreen may warn the
 first time (click More info > Run anyway). See
 [Antivirus warnings](#antivirus-warnings-and-checksums).
+
+## Android (APK)
+The Android app sorts games on the phone, tablet or handheld itself, including on its SD card. It
+needs **Android 11 or newer, 64-bit**.
+
+1. Open **Actions > Build Android .apk**, pick the latest successful run and download the
+   **NeonRomManager-android** artifact (a zip), or take the `.apk` from a release that has one.
+2. Open the `.apk` on the device and allow installing from that source.
+3. Start the app, choose your ROMs folder and turn on **All files access** when it asks. Sorting
+   can't work without it: Android otherwise hides ROM files from apps.
+
+| Works on Android | Only in the Windows app |
+|---|---|
+| Scan and identify, tabs, search, filters, duplicates | NSZ / XCZ compression, decompression and verify |
+| Organize for every device profile, SD card check, rename, saves, **Undo last** | `.7z` and `.rar` archives (`.zip` works) |
+| Arcade sorting with catver.ini and a DAT | NxFileViewer |
+| `.pkg` details and renaming | Send to PS5, PS4 / PS5 exploit host |
+| Covers (local, in the file, online), Switch NCA integrity check, CSV export (to `Download`) | PS4 and 8BitDo controller status, picking a cover from a search list |
+
+It is the same program: `android/` holds a phone interface (a web page inside the app) that drives
+`rom_organizer.py` through `headless_tk.py`, a stand-in for Tkinter that draws nothing. A fix or a
+new device profile in `rom_organizer.py` reaches both apps.
+
+**Building it:** `cd android && gradle assembleRelease`, with JDK 17, the Android SDK, Gradle 8.14
+and Python 3.13. GitHub Actions does this for every pull request and runs a sort, copy, move and
+undo on an Android 14 emulator.
+
+**Signing the APK:** Android only installs an update that is signed with the same key as the
+installed copy. Without your own key, every build gets a different throwaway one, so uninstall the
+old version first (your games stay; the app's settings, saved covers and undo history go). To
+fix that, make a key once and keep it safe:
+
+```
+keytool -genkeypair -keystore release.jks -alias neon -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Then add three repository secrets (**Settings > Secrets and variables > Actions**):
+`ANDROID_KEYSTORE_BASE64` (the file, base64-encoded), `ANDROID_KEYSTORE_PASSWORD` and
+`ANDROID_KEY_ALIAS` (`neon`).
+
+**Adding it to a release:** after publishing with **Build Windows .exe**, run **Build Android
+.apk** with the same version.
 
 ## Run from source
 ```
